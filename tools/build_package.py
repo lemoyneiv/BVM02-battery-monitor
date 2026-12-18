@@ -59,15 +59,35 @@ D8_JAR = os.path.join(BT_DIR, "lib", "d8.jar")
 APKSIGNER_JAR = os.path.join(BT_DIR, "lib", "apksigner.jar")
 
 DEFAULT_KEYS_DIR = os.path.abspath(os.path.join(BASE_DIR, "..", "build", "keys"))
-PERSISTENT_GEMINI_DIR = os.path.expanduser("~/.gemini")
-if os.path.isfile(os.path.join(DEFAULT_KEYS_DIR, "author.key")):
+HMGAPI_KEYS_DIR = os.path.expanduser("~/.hmgapi")
+GEMINI_KEYS_DIR = os.path.join(os.path.expanduser("~/.gemini"), "bvm02-keys")
+if os.environ.get("HMGAPI_KEY"):
+    AUTHOR_KEY = os.path.expanduser(os.environ["HMGAPI_KEY"])
+    KEYS_DIR = os.path.dirname(os.path.abspath(AUTHOR_KEY))
+elif os.path.isfile(os.path.join(HMGAPI_KEYS_DIR, "author.key")):
+    KEYS_DIR = HMGAPI_KEYS_DIR
+    AUTHOR_KEY = os.path.join(KEYS_DIR, "author.key")
+elif os.path.isfile(os.path.join(DEFAULT_KEYS_DIR, "author.key")):
     KEYS_DIR = DEFAULT_KEYS_DIR
-elif os.path.isdir(PERSISTENT_GEMINI_DIR):
-    KEYS_DIR = os.path.join(PERSISTENT_GEMINI_DIR, "bvm02-keys")
+    AUTHOR_KEY = os.path.join(KEYS_DIR, "author.key")
+elif os.path.isdir(os.path.expanduser("~/.gemini")):
+    KEYS_DIR = GEMINI_KEYS_DIR
+    AUTHOR_KEY = os.path.join(KEYS_DIR, "author.key")
 else:
-    KEYS_DIR = DEFAULT_KEYS_DIR
-AUTHOR_KEY = os.path.join(KEYS_DIR, "author.key")
-APP_KEYSTORE = os.path.join(KEYS_DIR, "bvm02-app.keystore")
+    KEYS_DIR = HMGAPI_KEYS_DIR if os.path.isdir(HMGAPI_KEYS_DIR) else DEFAULT_KEYS_DIR
+    AUTHOR_KEY = os.path.join(KEYS_DIR, "author.key")
+
+_APP_KS_NAME = "bvm02-app.keystore"
+if os.environ.get("HMGAPI_APP_KEY"):
+    APP_KEYSTORE = os.path.expanduser(os.environ["HMGAPI_APP_KEY"])
+else:
+    APP_KEYSTORE = os.path.join(KEYS_DIR, _APP_KS_NAME)
+    if not os.path.isfile(APP_KEYSTORE):
+        for _cand_dir in (HMGAPI_KEYS_DIR, DEFAULT_KEYS_DIR, GEMINI_KEYS_DIR):
+            _cand = os.path.join(_cand_dir, _APP_KS_NAME)
+            if os.path.isfile(_cand):
+                APP_KEYSTORE = _cand
+                break
 
 BUILD_DIR = os.path.join(BASE_DIR, "build")
 DIST_DIR = os.path.join(BASE_DIR, "dist")

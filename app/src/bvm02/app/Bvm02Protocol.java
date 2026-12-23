@@ -18,7 +18,7 @@ import java.util.UUID;
  */
 public final class Bvm02Protocol {
 
-    public static final String APP_VERSION = "0.3.0";
+    public static final String APP_VERSION = "0.4.0";
 
     private static final Charset UTF8 = Charset.forName("UTF-8");
 
@@ -58,6 +58,10 @@ public final class Bvm02Protocol {
     public static final int CMD_RESTART          = 0x33;
     public static final int CMD_SET_PASSWORD     = 0x35;
     public static final int CMD_VERIFY_PASSWORD  = 0x36;
+
+    public static final long HISTORY_SAMPLE_INTERVAL_MS = 2L * 60L * 1000L;
+    public static final int MIN_PLAUSIBLE_CENTIVOLTS = 500;
+    public static final int MAX_PLAUSIBLE_CENTIVOLTS = 3600;
 
     // Known advertised BLE name prefixes/substrings for LNEX BVM02 family sensors
     private static final String[] KNOWN_NAME_TOKENS = {
@@ -114,6 +118,60 @@ public final class Bvm02Protocol {
             this.payload = payload;
             this.checksumValid = checksumValid;
             this.rawHex = rawHex;
+        }
+    }
+
+    public static final class HistorySample {
+        public final long epochMs;
+        public final int centivolts;
+        public final boolean engineRunning;
+        public final boolean hasTemp;
+        public final int tempCelsius;
+
+        public HistorySample(long epochMs, int centivolts, boolean engineRunning) {
+            this(epochMs, centivolts, engineRunning, false, 0);
+        }
+
+        public HistorySample(long epochMs, int centivolts, boolean engineRunning,
+                             boolean hasTemp, int tempCelsius) {
+            this.epochMs = epochMs;
+            this.centivolts = centivolts;
+            this.engineRunning = engineRunning;
+            this.hasTemp = hasTemp;
+            this.tempCelsius = tempCelsius;
+        }
+
+        public float volts() {
+            return centivolts / 100.0f;
+        }
+    }
+
+    public static final class HistoryPage {
+        public final int protocolVersion;
+        public final List<HistorySample> samples;
+        public final boolean endOfHistory;
+        public final int nextRecordIndex;
+        public final String rawHex;
+
+        public HistoryPage(int protocolVersion, List<HistorySample> samples,
+                           boolean endOfHistory, int nextRecordIndex, String rawHex) {
+            this.protocolVersion = protocolVersion;
+            this.samples = samples;
+            this.endOfHistory = endOfHistory;
+            this.nextRecordIndex = nextRecordIndex;
+            this.rawHex = rawHex;
+        }
+    }
+
+    public static final class HistoryV1Slot {
+        public final int daysAgo;
+        public final int hour;
+        public final long hourStartEpochMs;
+
+        public HistoryV1Slot(int daysAgo, int hour, long hourStartEpochMs) {
+            this.daysAgo = daysAgo;
+            this.hour = hour;
+            this.hourStartEpochMs = hourStartEpochMs;
         }
     }
 
@@ -343,6 +401,227 @@ public final class Bvm02Protocol {
      */
     public static byte[] buildSetPasswordCmd(String pin4) {
         return buildFrame(CMD_SET_PASSWORD, encodePinDigits(pin4));
+    }
+
+    /**
+     * Command 0x02: Request 1 hour of 2-minute stored voltage history (FW < 2.0, e.g. v1.14).
+     * TX payload: [daysAgo (0=today..30), hourIndex (0..23), 0x00].
+     */
+    public static byte[] buildGetHistoryV1Cmd(int daysAgo, int hourIndex) {
+        int clampedDays = Math.max(0, Math.min(31, daysAgo));
+        int clampedHour = Math.max(0, Math.min(23, hourIndex));
+        byte[] payload = new byte[] {
+            (byte) (clampedDays & 0xFF),
+            (byte) (clampedHour & 0xFF),
+            0x00
+        };
+        return buildFrame(CMD_GET_HISTORY_V1, payload);
+    }
+
+    /**
+     * Command 0x30: Request stored history / trip log page by sequential index (FW >= 2.0).
+     * TX payload: [recordIndex / 256, recordIndex % 256, 0x00].
+     */
+    public static byte[] buildGetHistoryV2Cmd(int recordIndex) {
+        int idx = Math.max(0, Math.min(0xFFFF, recordIndex));
+        byte[] payload = new byte[] {
+            (byte) ((idx >>> 8) & 0xFF),
+            (byte) (idx & 0xFF),
+            0x00
+        };
+        return buildFrame(CMD_GET_HISTORY_V2, payload);
+    }
+
+    /**
+     * Plans ordered (daysAgo, hour) slots for incremental FW < 2.0 history pull since
+     * {@code watermarkEpochMs}, bounded to {@code maxPages} and {@code maxDaysBack}.
+     */
+    public static List<HistoryV1Slot> planHistoryV1Pages(
+            long watermarkEpochMs,
+            long nowEpochMs,
+            TimeZone tz,
+            int maxPages,
+            int maxDaysBack) {
+        List<HistoryV1Slot> slots = new ArrayList<HistoryV1Slot>();
+        if (nowEpochMs <= 0L || maxPages <= 0) return slots;
+        TimeZone effTz = (tz != null) ? tz : TimeZone.getDefault();
+        int capDays = Math.max(0, Math.min(30, maxDaysBack));
+
+        Calendar todayStart = Calendar.getInstance(effTz);
+        todayStart.setTimeInMillis(nowEpochMs);
+        int curHour = todayStart.get(Calendar.HOUR_OF_DAY);
+        todayStart.set(Calendar.HOUR_OF_DAY, 0);
+        todayStart.set(Calendar.MINUTE, 0);
+        todayStart.set(Calendar.SECOND, 0);
+        todayStart.set(Calendar.MILLISECOND, 0);
+
+        long earliestEpochMs = nowEpochMs - ((long) capDays * 86_400_000L);
+        if (watermarkEpochMs > earliestEpochMs) {
+            // Re-read the watermark hour itself so partial hours finish cleanly
+            earliestEpochMs = watermarkEpochMs - 3_600_000L;
+        }
+
+        // Walk chronologically oldest -> newest so watermark advances monotonically if interrupted
+        List<HistoryV1Slot> all = new ArrayList<HistoryV1Slot>();
+        for (int d = capDays; d >= 0; d--) {
+            Calendar dayCal = (Calendar) todayStart.clone();
+            if (d > 0) dayCal.add(Calendar.DAY_OF_YEAR, -d);
+            int maxH = (d == 0) ? curHour : 23;
+            for (int h = 0; h <= maxH; h++) {
+                Calendar hCal = (Calendar) dayCal.clone();
+                hCal.set(Calendar.HOUR_OF_DAY, h);
+                long hStart = hCal.getTimeInMillis();
+                long hEnd = hStart + 3_600_000L;
+                if (hEnd >= earliestEpochMs && hStart <= nowEpochMs) {
+                    all.add(new HistoryV1Slot(d, h, hStart));
+                }
+            }
+        }
+        if (all.size() <= maxPages) {
+            return all;
+        }
+        // When catching up across many days, keep the most recent maxPages hours
+        return new ArrayList<HistoryV1Slot>(all.subList(all.size() - maxPages, all.size()));
+    }
+
+    /**
+     * Parses a Command 0x02 (History v1, FW < 2.0) response frame.
+     *
+     * <p>RX payload begins with a 2-byte header ({@code [daysAgo, hour]}) followed by 30
+     * 2-minute voltage samples starting at payload offset 2. Supports both standard 16-bit
+     * big-endian centivolt samples (60 bytes; bit 15 optionally indicating charging/engine)
+     * and compact 8-bit decivolt fallback (30 bytes). Empty/unwritten flash slots
+     * ({@code 0x0000} / {@code 0xFFFF}) and future timestamps are skipped cleanly.</p>
+     */
+    public static HistoryPage parseHistoryV1Response(
+            DecodedFrame frame,
+            int requestedDaysAgo,
+            int requestedHour,
+            long nowEpochMs,
+            TimeZone tz,
+            boolean is24V) {
+        if (frame == null || frame.cmd != CMD_GET_HISTORY_V1 || frame.payload == null) {
+            return new HistoryPage(1, new ArrayList<HistorySample>(), true, 0, frame != null ? frame.rawHex : "");
+        }
+        byte[] p = frame.payload;
+        List<HistorySample> samples = new ArrayList<HistorySample>();
+        if (p.length < 4) {
+            return new HistoryPage(1, samples, true, 0, frame.rawHex);
+        }
+
+        int daysAgo = requestedDaysAgo;
+        int hour = requestedHour;
+        int hdrDays = p[0] & 0xFF;
+        int hdrHour = p[1] & 0xFF;
+        if (hdrDays <= 31 && hdrHour <= 23) {
+            daysAgo = hdrDays;
+            hour = hdrHour;
+        }
+
+        TimeZone effTz = (tz != null) ? tz : TimeZone.getDefault();
+        Calendar cal = Calendar.getInstance(effTz);
+        cal.setTimeInMillis(nowEpochMs);
+        if (daysAgo > 0) cal.add(Calendar.DAY_OF_YEAR, -daysAgo);
+        cal.set(Calendar.HOUR_OF_DAY, hour);
+        cal.set(Calendar.MINUTE, 0);
+        cal.set(Calendar.SECOND, 0);
+        cal.set(Calendar.MILLISECOND, 0);
+        long hourBaseMs = cal.getTimeInMillis();
+        long futureLimitMs = nowEpochMs + 10L * 60L * 1000L;
+        int chargeThresholdCv = is24V ? 2640 : 1320;
+
+        int dataLen = p.length - 2;
+        if (dataLen >= 60) {
+            int count = Math.min(30, dataLen / 2);
+            for (int i = 0; i < count; i++) {
+                int off = 2 + (i * 2);
+                int raw = ((p[off] & 0xFF) << 8) | (p[off + 1] & 0xFF);
+                if (raw == 0x0000 || raw == 0xFFFF) continue;
+                boolean engFlag = (raw & 0x8000) != 0;
+                int cv = raw & 0x7FFF;
+                if (cv < MIN_PLAUSIBLE_CENTIVOLTS || cv > MAX_PLAUSIBLE_CENTIVOLTS) continue;
+                long sampleMs = hourBaseMs + (i * HISTORY_SAMPLE_INTERVAL_MS);
+                if (sampleMs > futureLimitMs) continue;
+                samples.add(new HistorySample(sampleMs, cv, engFlag || cv >= chargeThresholdCv));
+            }
+        } else if (dataLen >= 30) {
+            // Compact 1-byte per sample fallback (0.1V units, e.g. 126 -> 1260 cV)
+            for (int i = 0; i < 30; i++) {
+                int raw = p[2 + i] & 0xFF;
+                if (raw == 0x00 || raw == 0xFF) continue;
+                int cv = raw * 10;
+                if (cv < MIN_PLAUSIBLE_CENTIVOLTS || cv > MAX_PLAUSIBLE_CENTIVOLTS) continue;
+                long sampleMs = hourBaseMs + (i * HISTORY_SAMPLE_INTERVAL_MS);
+                if (sampleMs > futureLimitMs) continue;
+                samples.add(new HistorySample(sampleMs, cv, cv >= chargeThresholdCv));
+            }
+        }
+
+        return new HistoryPage(1, samples, samples.isEmpty(), 0, frame.rawHex);
+    }
+
+    /**
+     * Parses a Command 0x30 (History v2 &amp; Trip Log, FW >= 2.0) response frame.
+     *
+     * <p>RX payload layout: 4-byte big-endian GMT epoch seconds header followed by big-endian
+     * 16-bit voltage samples at 2-minute intervals ({@code 0xFFFF} terminates stored history;
+     * MSB {@code 0x8000} encodes engine-running / driving state).</p>
+     */
+    public static HistoryPage parseHistoryV2Response(
+            DecodedFrame frame,
+            int requestedRecordIndex,
+            long nowEpochMs,
+            boolean is24V) {
+        if (frame == null || frame.cmd != CMD_GET_HISTORY_V2 || frame.payload == null) {
+            return new HistoryPage(2, new ArrayList<HistorySample>(), true, requestedRecordIndex + 1,
+                    frame != null ? frame.rawHex : "");
+        }
+        byte[] p = frame.payload;
+        List<HistorySample> samples = new ArrayList<HistorySample>();
+        if (p.length < 6) {
+            return new HistoryPage(2, samples, true, requestedRecordIndex + 1, frame.rawHex);
+        }
+        int head2 = ((p[0] & 0xFF) << 8) | (p[1] & 0xFF);
+        if (head2 == 0xFFFF) {
+            return new HistoryPage(2, samples, true, requestedRecordIndex + 1, frame.rawHex);
+        }
+
+        long baseSec = ((long) (p[0] & 0xFF) << 24)
+                | ((long) (p[1] & 0xFF) << 16)
+                | ((long) (p[2] & 0xFF) << 8)
+                | ((long) (p[3] & 0xFF));
+        long baseMs = baseSec * 1000L;
+        // Sanity check: must be >= 2020-01-01 and not >1 day in the future
+        if (baseMs < 1_577_836_800_000L || baseMs > nowEpochMs + 86_400_000L) {
+            return new HistoryPage(2, samples, true, requestedRecordIndex + 1, frame.rawHex);
+        }
+
+        boolean sawEndSentinel = false;
+        int chargeThresholdCv = is24V ? 2640 : 1320;
+        long futureLimitMs = nowEpochMs + 10L * 60L * 1000L;
+        int count = (p.length - 4) / 2;
+        for (int i = 0; i < count; i++) {
+            int off = 4 + (i * 2);
+            int raw = ((p[off] & 0xFF) << 8) | (p[off + 1] & 0xFF);
+            if (raw == 0xFFFF) {
+                sawEndSentinel = true;
+                break;
+            }
+            if (raw == 0x0000) continue;
+            boolean engFlag = (raw & 0x8000) != 0;
+            int cv = raw & 0x7FFF;
+            if (cv < MIN_PLAUSIBLE_CENTIVOLTS || cv > MAX_PLAUSIBLE_CENTIVOLTS) continue;
+            long sampleMs = baseMs + (i * HISTORY_SAMPLE_INTERVAL_MS);
+            if (sampleMs > futureLimitMs) continue;
+            samples.add(new HistorySample(sampleMs, cv, engFlag || cv >= chargeThresholdCv));
+        }
+
+        return new HistoryPage(
+                2,
+                samples,
+                sawEndSentinel || samples.isEmpty(),
+                requestedRecordIndex + 1,
+                frame.rawHex);
     }
 
     public static boolean isValidPin(String pin) {

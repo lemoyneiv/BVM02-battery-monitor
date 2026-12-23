@@ -45,7 +45,7 @@
                 android:id="@+id/tv_app_version"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="v0.3.0"
+                android:text="v0.4.0"
                 android:textColor="@color/text_secondary"
                 android:textSize="11sp" />
         </LinearLayout>
@@ -551,6 +551,19 @@
                             android:ellipsize="end" />
 
                         <Button
+                            android:id="@+id/btn_sync_history"
+                            android:layout_width="wrap_content"
+                            android:layout_height="32dp"
+                            android:layout_marginRight="6dp"
+                            android:paddingLeft="12dp"
+                            android:paddingRight="12dp"
+                            android:background="#1f3b57"
+                            android:text="Sync 24/7"
+                            android:textColor="@color/accent_cyan"
+                            android:textStyle="bold"
+                            android:textSize="12sp" />
+
+                        <Button
                             android:id="@+id/btn_clear_graph"
                             android:layout_width="wrap_content"
                             android:layout_height="32dp"
@@ -626,7 +639,7 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="Tap Start BLE Scan to discover nearby BVM02 monitors (API 19 startLeScan)."
+                    android:text="Tap Start BLE Scan to discover nearby BVM02 monitors via HMG-API @hmgapi-ble."
                     android:textColor="@color/text_secondary"
                     android:textSize="13sp"
                     android:maxLines="2"

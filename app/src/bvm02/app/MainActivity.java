@@ -94,6 +94,7 @@ public class MainActivity extends Activity implements BleClient.Listener, DiagLo
     private TextView tvStatMinmax;
     private TextView tvStatUpdated;
     private TextView tvChartSubtitle;
+    private Button btnSyncHistory;
     private Button btnClearGraph;
     private VoltageSparklineView viewSparkline;
 
@@ -234,7 +235,20 @@ public class MainActivity extends Activity implements BleClient.Listener, DiagLo
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        Bvm02SyncService.setUiForeground(this, true);
+    }
+
+    @Override
+    protected void onPause() {
+        Bvm02SyncService.setUiForeground(this, false);
+        super.onPause();
+    }
+
+    @Override
     protected void onDestroy() {
+        Bvm02SyncService.setUiForeground(this, false);
         DiagLogger.setListener(null);
         unregisterBtStateReceiver();
         uiHandler.removeCallbacksAndMessages(null);
@@ -292,6 +306,7 @@ public class MainActivity extends Activity implements BleClient.Listener, DiagLo
         tvStatMinmax = (TextView) findViewById(R.id.tv_stat_minmax);
         tvStatUpdated = (TextView) findViewById(R.id.tv_stat_updated);
         tvChartSubtitle = (TextView) findViewById(R.id.tv_chart_subtitle);
+        btnSyncHistory = (Button) findViewById(R.id.btn_sync_history);
         btnClearGraph = (Button) findViewById(R.id.btn_clear_graph);
         viewSparkline = (VoltageSparklineView) findViewById(R.id.view_sparkline);
 
@@ -425,6 +440,27 @@ public class MainActivity extends Activity implements BleClient.Listener, DiagLo
                 }
             }
         });
+
+        if (btnSyncHistory != null) {
+            btnSyncHistory.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (bleClient.getConnectionState() != BleClient.ConnState.STREAMING) {
+                        Toast.makeText(MainActivity.this,
+                                "Connect to a BVM02 sensor first to pull 24/7 history",
+                                Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    if (bleClient.isHistorySyncInProgress()) {
+                        Toast.makeText(MainActivity.this,
+                                "24/7 history sync is already in progress",
+                                Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    bleClient.requestHistorySync();
+                }
+            });
+        }
 
         btnClearGraph.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -615,6 +651,13 @@ public class MainActivity extends Activity implements BleClient.Listener, DiagLo
             btnToggleConn.setText("Scan BLE");
             btnToggleConn.setBackgroundColor(colorRes(R.color.accent_blue));
         }
+        if (btnSyncHistory != null) {
+            boolean canSync = (st == BleClient.ConnState.STREAMING) && !bleClient.isHistorySyncInProgress();
+            btnSyncHistory.setEnabled(canSync);
+            if (!bleClient.isHistorySyncInProgress()) {
+                btnSyncHistory.setText("Sync 24/7");
+            }
+        }
     }
 
     private void resetSessionTelemetryStats() {
@@ -650,7 +693,7 @@ public class MainActivity extends Activity implements BleClient.Listener, DiagLo
         } else if (!enabled) {
             tvDiagInfo.setText("BT HW: OFF\nEnable Bluetooth to connect");
         } else {
-            tvDiagInfo.setText("BT HW: ON (API 19 LE)\nGATT: " + st.name());
+            tvDiagInfo.setText("BT HW: ON (@hmgapi-ble)\nGATT: " + st.name());
         }
     }
 
@@ -941,6 +984,30 @@ public class MainActivity extends Activity implements BleClient.Listener, DiagLo
                     "Sensor rejected PIN '" + (sensor != null ? sensor.pin : "")
                             + "'. Tap Sensor Config to update PIN (or power-cycle BVM02 to reset to 0000).",
                     Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override
+    public void onHistorySyncProgress(SensorConfig sensor, boolean inProgress,
+                                      int addedSamples, int totalSamples, String summary) {
+        if (isFinishing()) return;
+        if (btnSyncHistory != null) {
+            if (inProgress) {
+                btnSyncHistory.setEnabled(false);
+                btnSyncHistory.setText("Syncing...");
+            } else {
+                boolean canSync = (bleClient.getConnectionState() == BleClient.ConnState.STREAMING);
+                btnSyncHistory.setEnabled(canSync);
+                btnSyncHistory.setText("Sync 24/7");
+            }
+        }
+        if (summary != null && !summary.isEmpty()) {
+            if (tvChartSubtitle != null) {
+                tvChartSubtitle.setText(summary);
+            }
+            if (!inProgress) {
+                Toast.makeText(this, summary, Toast.LENGTH_LONG).show();
+            }
         }
     }
 

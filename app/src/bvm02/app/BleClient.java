@@ -2,22 +2,15 @@ package bvm02.app;
 
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
-import android.bluetooth.BluetoothGatt;
-import android.bluetooth.BluetoothGattCallback;
-import android.bluetooth.BluetoothGattCharacteristic;
-import android.bluetooth.BluetoothGattDescriptor;
-import android.bluetooth.BluetoothGattService;
 import android.bluetooth.BluetoothManager;
 import android.bluetooth.BluetoothProfile;
-import android.content.BroadcastReceiver;
 import android.content.Context;
-import android.content.Intent;
-import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.ParcelUuid;
 import android.os.SystemClock;
+
+import hmgapi.client.Ble;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -27,32 +20,36 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TimeZone;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Gen5W Android 4.4.2 (API 19) Bluetooth LE Scanner & Serialized GATT Client for LNEX BVM02.
+ * Gen5W Bluetooth LE Scanner &amp; Serialized GATT Client for LNEX BVM02 built directly on
+ * HMG-API's native BLE Central ({@code @hmgapi-ble}, {@link Ble}, up to 4 concurrent links).
  *
- * Key API 19 / Broadcom KitKat architectural safeguards:
- *  1. Uses API 18/19 BluetoothAdapter.startLeScan / stopLeScan (never API 21 BluetoothLeScanner),
- *     with automatic fallback to BluetoothAdapter.startDiscovery() (Dual-Mode BT/BLE inquiry) when
- *     Gen5W Broadcom firmware returns false from startLeScan().
- *  2. Always stops active LE scan and cancels inquiry discovery BEFORE calling 3-arg
- *     BluetoothDevice.connectGatt(ctx, false, cb) on the main thread to avoid status 133 collisions.
- *  3. Operates strictly in non-MTU mode (20-byte ATT payload; never calls API 21 requestMtu),
- *     reassembling multi-chunk notifications on 0xFFF4 via Bvm02Protocol.FrameAssembler.
- *  4. Strictly serializes all GATT operations (CCCD descriptor write, characteristic reads,
- *     characteristic writes) one-at-a-time with a per-operation watchdog timeout.
- *  5. Immediately invokes gatt.close() on disconnect/shutdown so Android 4.4's limited system-wide
- *     GATT clientIf slots are never leaked, and passive Classic BT (HFP/A2DP) is never disturbed.
+ * <p>Key architectural safeguards:</p>
+ * <ul>
+ *   <li>Uses {@link Ble} ({@code "ble": {"central": true}}) so BVM02 coexists cleanly alongside
+ *       {@code brake-indicator-gen5w} and other BLE mods with zero runtime hooks or JNI libraries.</li>
+ *   <li>Immediately locks {@code 0xFFF1} read-only via {@link Ble#protectCharacteristic} upon GATT
+ *       discovery to prevent accidental OTA bootloader writes.</li>
+ *   <li>Filters inbound notifications strictly to {@code 0xFFF4}, silently ignoring FW v1.14's
+ *       unsolicited 10 Hz {@code 0x180F} Battery Service notifications.</li>
+ *   <li>Supports live {@code 0xFFF2} voltage/temperature polling AND incremental Phase 2 on-sensor
+ *       flash history sync ({@code Cmd 0x02} for FW &lt; 2.0, {@code Cmd 0x30} for FW &gt;= 2.0)
+ *       with shared handoff persistence via {@link Bvm02HandoffStore}.</li>
+ * </ul>
  */
 public final class BleClient {
 
     public static final long SCAN_DURATION_MS = 12000L;
-    public static final long DISCOVERY_FALLBACK_DURATION_MS = 14000L;
     public static final long VOLTAGE_POLL_INTERVAL_MS = 1500L;
     private static final long GATT_OP_TIMEOUT_MS = 3500L;
-    private static final long CONNECT_TIMEOUT_MS = 12000L;
+    private static final long CONNECT_TIMEOUT_MS = 15000L;
+    private static final long HISTORY_PAGE_TIMEOUT_MS = 2800L;
+    private static final int MAX_HISTORY_PAGES_PER_SYNC = 48;
+    private static final int MAX_HISTORY_DAYS_BACK = 7;
 
     public enum ConnState {
         DISCONNECTED,
@@ -102,6 +99,7 @@ public final class BleClient {
                                boolean resolvedIs24V, int socPercent, Bvm02Protocol.HealthStatus health);
         void onSensorMetadataUpdated(SensorConfig sensor, float fwVersion, int hwVersion, String remoteName);
         void onPasswordResult(SensorConfig sensor, boolean accepted);
+        void onHistorySyncProgress(SensorConfig sensor, boolean inProgress, int addedSamples, int totalSamples, String summary);
     }
 
     private enum OpKind {
@@ -127,35 +125,35 @@ public final class BleClient {
     private final Context appContext;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Listener listener;
+    private final Bvm02HandoffStore handoffStore;
 
     private BluetoothManager btManager;
     private BluetoothAdapter btAdapter;
 
-    // BLE / Dual-Mode / @bvm02_ble Bridge Scanner state
+    // HMG-API @hmgapi-ble session & scanner state (guarded on mainHandler)
+    private volatile Ble bleSession = null;
+    private boolean sessionOpening = false;
+    private Runnable pendingSessionReadyAction = null;
     private boolean isScanning = false;
-    private boolean usingDiscoveryFallback = false;
-    private boolean usingBridgeBackend = false;
-    private boolean discoveryReceiverRegistered = false;
     private final Map<String, ScannedDevice> scannedMap = new LinkedHashMap<String, ScannedDevice>();
-    private final Map<String, Integer> bridgeAddrTypes = new LinkedHashMap<String, Integer>();
+    private final Map<String, Integer> knownAddrTypes = new LinkedHashMap<String, Integer>();
 
     // Active GATT connection state (guarded on mainHandler)
     private final AtomicInteger connGeneration = new AtomicInteger(0);
     private ConnState connState = ConnState.DISCONNECTED;
     private SensorConfig activeSensor = null;
-    private BluetoothGatt activeGatt = null;
-    private BluetoothGattService activeServiceFff0 = null;
-    private BtBleBridgeClient.StreamSession activeBridgeSession = null;
-    private Runnable pendingBridgeReadyAction = null;
-    private boolean bridgeServiceReady = false;
-    private final Map<UUID, Integer> bridgeCharProps = new LinkedHashMap<UUID, Integer>();
+    private String activeMac = "";
+    private boolean gattReady = false;
+    private final Map<UUID, Integer> discoveredCharProps = new LinkedHashMap<UUID, Integer>();
     private final Bvm02Protocol.FrameAssembler rxAssembler = new Bvm02Protocol.FrameAssembler();
-    private boolean retriedStatus133 = false;
 
     // Discovered metadata & counters
     private float activeFwVersion = 0.0f;
     private int activeHwVersion = 0;
     private String activeRemoteName = "";
+    private boolean lastHardware24V = false;
+    private Bvm02Protocol.RealtimeReading lastReading = null;
+    private long lastHandoffWriteElapsedMs = 0L;
     private int rxReadCount = 0;
     private int rxNotifyCount = 0;
     private int txWriteCount = 0;
@@ -164,11 +162,26 @@ public final class BleClient {
     // Serialized GATT operation queue
     private final List<GattOp> opQueue = new ArrayList<GattOp>();
     private GattOp inflightOp = null;
-    private int discoverRetryCount = 0;
+
+    // Incremental Phase 2 history download state
+    private boolean historySyncInProgress = false;
+    private boolean historyUseV2 = false;
+    private final List<Bvm02Protocol.HistoryV1Slot> pendingV1Slots = new ArrayList<Bvm02Protocol.HistoryV1Slot>();
+    private Bvm02Protocol.HistoryV1Slot activeV1Slot = null;
+    private int activeV2Index = 0;
+    private int historyPagesRequested = 0;
+    private int historyPagesLoggedRaw = 0;
+    private final List<Bvm02Protocol.HistorySample> collectedHistory = new ArrayList<Bvm02Protocol.HistorySample>();
+    private long historySyncNowMs = 0L;
 
     public BleClient(Context context, Listener listener) {
+        this(context, listener, new Bvm02HandoffStore());
+    }
+
+    public BleClient(Context context, Listener listener, Bvm02HandoffStore handoffStore) {
         this.appContext = context.getApplicationContext();
         this.listener = listener;
+        this.handoffStore = handoffStore != null ? handoffStore : new Bvm02HandoffStore();
         refreshAdapterReferences();
     }
 
@@ -227,12 +240,13 @@ public final class BleClient {
     }
 
     public boolean isUsingDiscoveryFallback() {
-        return usingDiscoveryFallback;
+        return false;
     }
 
-    /**
-     * Generates a non-invasive diagnostic report of the Gen5W Bluetooth hardware & coexistence state.
-     */
+    public boolean isHistorySyncInProgress() {
+        return historySyncInProgress;
+    }
+
     public String buildHardwareSummary() {
         refreshAdapterReferences();
         StringBuilder sb = new StringBuilder(520);
@@ -266,16 +280,16 @@ public final class BleClient {
             sb.append("Adapter query warning: ").append(t.getMessage()).append('\n');
         }
 
-        boolean bridgeOpen = activeBridgeSession != null && activeBridgeSession.isOpen();
+        boolean sessionOpen = bleSession != null && bleSession.isOpen();
+        Boolean ownerBle = Ble.ownerSwitchState();
         sb.append("Adapter: ").append(name).append(" [").append(addr).append("]  State=").append(adapterStateStr(state))
                 .append("  BLE_XML=").append(hasFeatureXml).append('\n');
         sb.append("Classic BT Coexistence: HFP=").append(profileStateStr(hfp))
                 .append("  A2DP=").append(profileStateStr(a2dp))
                 .append("  Bonded=").append(bondedCount).append('\n');
-        sb.append("BLE Transport: ").append(BtStackProbe.getLiveIBluetoothGatt(btAdapter) != null
-                ? "Android IBluetoothGatt"
-                : ("@bvm02_ble Direct HCI/ATT Bridge (" + (bridgeOpen ? "CONNECTED" : "STANDBY") + ")"))
-                .append('\n');
+        sb.append("BLE Transport: HMG-API Native @hmgapi-ble (")
+                .append(sessionOpen ? "OPEN" : "STANDBY")
+                .append(", owner_ble=").append(ownerBle != null ? ownerBle : "unknown").append(")\n");
         sb.append("GATT Session: ").append(connState.name())
                 .append(activeSensor != null ? (" (" + activeSensor.mac + ")") : "")
                 .append("  |  Reads=").append(rxReadCount)
@@ -285,184 +299,239 @@ public final class BleClient {
         return sb.toString();
     }
 
-    // ================= BLE SCANNING + DUAL-MODE DISCOVERY FALLBACK =================
+    // ================= HMG-API @hmgapi-ble SESSION LIFECYCLE =================
+
+    private void ensureBleSessionAndRun(final Runnable onReady) {
+        if (bleSession != null && bleSession.isOpen()) {
+            onReady.run();
+            return;
+        }
+        pendingSessionReadyAction = onReady;
+        if (sessionOpening) {
+            return;
+        }
+        sessionOpening = true;
+
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    final Ble[] holder = new Ble[1];
+                    Ble opened = Ble.connect(new Ble.SimpleListener() {
+                        @Override
+                        public void onScanStateChanged(final boolean scanning) {
+                            mainHandler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (bleSession != holder[0]) return;
+                                    handleScanStateChanged(scanning);
+                                }
+                            });
+                        }
+
+                        @Override
+                        public void onAdvertisement(final Ble.AdvRecord record) {
+                            mainHandler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (bleSession != holder[0]) return;
+                                    handleAdvertisement(record);
+                                }
+                            });
+                        }
+
+                        @Override
+                        public void onConnectionStateChanged(final String mac, final boolean connected, final int handleOrReason) {
+                            mainHandler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (bleSession != holder[0]) return;
+                                    handleConnectionState(mac, connected, handleOrReason);
+                                }
+                            });
+                        }
+
+                        @Override
+                        public void onCharacteristicDiscovered(final String mac, final String serviceUuid,
+                                                               final String charUuid, final int valueHandle,
+                                                               final int properties, final int cccdHandle) {
+                            mainHandler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (bleSession != holder[0]) return;
+                                    if (mac != null && mac.equalsIgnoreCase(activeMac)) {
+                                        UUID u = expandShortUuid(charUuid);
+                                        if (u != null) {
+                                            discoveredCharProps.put(u, Integer.valueOf(properties));
+                                        }
+                                        DiagLogger.log("GATT_TABLE", "Discovered " + shortUuid(u)
+                                                + " in svc=" + serviceUuid + " props=0x" + Integer.toHexString(properties));
+                                    }
+                                }
+                            });
+                        }
+
+                        @Override
+                        public void onGattReady(final String mac, final int mtu) {
+                            mainHandler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (bleSession != holder[0]) return;
+                                    handleGattReady(mac, mtu);
+                                }
+                            });
+                        }
+
+                        @Override
+                        public void onCharacteristicRead(final String mac, final String charUuid, final byte[] value) {
+                            mainHandler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (bleSession != holder[0]) return;
+                                    if (activeSensor != null && mac != null && mac.equalsIgnoreCase(activeMac)) {
+                                        UUID u = expandShortUuid(charUuid);
+                                        rxReadCount++;
+                                        if (u != null) {
+                                            handleCharacteristicReadData(activeSensor, u, value != null ? value : new byte[0]);
+                                        }
+                                    }
+                                    completeInflightOp();
+                                }
+                            });
+                        }
+
+                        @Override
+                        public void onCharacteristicWrite(final String mac, final String charUuid) {
+                            mainHandler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (bleSession != holder[0]) return;
+                                    txWriteCount++;
+                                    completeInflightOp();
+                                }
+                            });
+                        }
+
+                        @Override
+                        public void onNotifyStateChanged(final String mac, final String charUuid, final boolean enabled) {
+                            mainHandler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (bleSession != holder[0]) return;
+                                    DiagLogger.log("GATT_OP", "Notify " + charUuid + " -> " + (enabled ? "ENABLED" : "DISABLED"));
+                                    completeInflightOp();
+                                }
+                            });
+                        }
+
+                        @Override
+                        public void onCharacteristicChanged(final String mac, final String charUuid, final byte[] value) {
+                            // Strictly ignore FW v1.14's unsolicited 10 Hz 0x180F Battery Service notifications
+                            final UUID u = expandShortUuid(charUuid);
+                            if (!Bvm02Protocol.UUID_CMD_NOTIFY.equals(u)) {
+                                return;
+                            }
+                            final byte[] copy = copyBytes(value);
+                            mainHandler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (bleSession != holder[0]) return;
+                                    if (activeSensor != null && mac != null && mac.equalsIgnoreCase(activeMac)) {
+                                        rxNotifyCount++;
+                                        handleCharacteristicNotification(activeSensor, u, copy);
+                                    }
+                                }
+                            });
+                        }
+
+                        @Override
+                        public void onError(final String mac, final String error) {
+                            mainHandler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (bleSession != holder[0]) return;
+                                    handleBleError(mac, error);
+                                }
+                            });
+                        }
+
+                        @Override
+                        public void onSessionClosed(final String reason) {
+                            mainHandler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (bleSession != holder[0]) return;
+                                    bleSession = null;
+                                    sessionOpening = false;
+                                    pendingSessionReadyAction = null;
+                                    gattReady = false;
+                                    discoveredCharProps.clear();
+                                    cancelHistorySyncInternal("BLE session closed (" + reason + ")");
+                                    DiagLogger.log("BT_BRIDGE", "@hmgapi-ble session closed: " + reason);
+                                    if (isScanning) {
+                                        isScanning = false;
+                                        mainHandler.removeCallbacks(stopScanTimeoutRunnable);
+                                        listener.onScanStateChanged(false, "@hmgapi-ble closed (" + reason + ")");
+                                    }
+                                    if (connState != ConnState.DISCONNECTED) {
+                                        SensorConfig prev = activeSensor;
+                                        closeGattInternal();
+                                        updateConnState(ConnState.DISCONNECTED, prev, "BLE session closed (" + reason + ")");
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    holder[0] = opened;
+                    mainHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            bleSession = opened;
+                            sessionOpening = false;
+                            DiagLogger.log("BT_BRIDGE", "Connected to HMG-API native @hmgapi-ble central");
+                            Runnable r = pendingSessionReadyAction;
+                            pendingSessionReadyAction = null;
+                            if (r != null) {
+                                r.run();
+                            }
+                        }
+                    });
+                } catch (final Throwable err) {
+                    mainHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            sessionOpening = false;
+                            pendingSessionReadyAction = null;
+                            String msg = err.getMessage() != null ? err.getMessage() : err.getClass().getSimpleName();
+                            DiagLogger.log("BT_BRIDGE", "@hmgapi-ble connect failed: " + msg);
+                            if (isScanning) {
+                                isScanning = false;
+                                mainHandler.removeCallbacks(stopScanTimeoutRunnable);
+                                listener.onScanStateChanged(false, msg);
+                            }
+                            if (connState != ConnState.DISCONNECTED) {
+                                SensorConfig prev = activeSensor;
+                                closeGattInternal();
+                                updateConnState(ConnState.DISCONNECTED, prev, msg);
+                            }
+                        }
+                    });
+                }
+            }
+        }, "Bvm02BleOpen");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    // ================= BLE SCANNING =================
 
     private final Runnable stopScanTimeoutRunnable = new Runnable() {
         @Override
         public void run() {
             if (isScanning) {
-                String mode = usingBridgeBackend ? "@bvm02_ble HCI LE"
-                        : (usingDiscoveryFallback ? "startDiscovery" : "startLeScan");
-                DiagLogger.log("BLE_SCAN", "Scan window completed (mode=" + mode
-                        + "). Total peripherals seen: " + scannedMap.size());
+                DiagLogger.log("BLE_SCAN", "@hmgapi-ble scan completed. Peripherals seen: " + scannedMap.size());
                 stopScan();
             }
-        }
-    };
-
-    private final BroadcastReceiver discoveryReceiver = new BroadcastReceiver() {
-        @Override
-        public void onReceive(Context context, Intent intent) {
-            if (intent == null || intent.getAction() == null) return;
-            final String action = intent.getAction();
-            if (BluetoothAdapter.ACTION_DISCOVERY_STARTED.equals(action)) {
-                DiagLogger.log("BLE_DISC", "Broadcast ACTION_DISCOVERY_STARTED received.");
-                return;
-            }
-            if (BluetoothAdapter.ACTION_DISCOVERY_FINISHED.equals(action)) {
-                DiagLogger.log("BLE_DISC", "Broadcast ACTION_DISCOVERY_FINISHED received (seen="
-                        + scannedMap.size() + ").");
-                if (isScanning && usingDiscoveryFallback) {
-                    stopScanInternal(true);
-                }
-                return;
-            }
-            if (BluetoothDevice.ACTION_FOUND.equals(action)
-                    || BluetoothDevice.ACTION_NAME_CHANGED.equals(action)) {
-                if (!isScanning || !usingDiscoveryFallback) return;
-                BluetoothDevice dev = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
-                if (dev == null) return;
-                String extraName = intent.getStringExtra(BluetoothDevice.EXTRA_NAME);
-                short rawRssi = intent.getShortExtra(BluetoothDevice.EXTRA_RSSI, Short.MIN_VALUE);
-                handleDiscoveredBroadcastDevice(dev, extraName, rawRssi, action);
-            }
-        }
-    };
-
-    private void handleDiscoveredBroadcastDevice(BluetoothDevice device, String extraName,
-                                                 short rawRssi, String action) {
-        String mac;
-        String devName = null;
-        int devType = BluetoothDevice.DEVICE_TYPE_UNKNOWN;
-        boolean hasUuidFff0 = false;
-        try {
-            mac = device.getAddress();
-            devName = device.getName();
-            devType = device.getType();
-            ParcelUuid[] uuids = device.getUuids();
-            if (uuids != null) {
-                for (int i = 0; i < uuids.length; i++) {
-                    if (uuids[i] != null && Bvm02Protocol.UUID_SERVICE.equals(uuids[i].getUuid())) {
-                        hasUuidFff0 = true;
-                        break;
-                    }
-                }
-            }
-        } catch (Throwable t) {
-            return;
-        }
-        if (mac == null || mac.isEmpty()) return;
-
-        String upperMac = mac.toUpperCase(Locale.US);
-        ScannedDevice prev = scannedMap.get(upperMac);
-
-        String candidateName = (extraName != null && !extraName.trim().isEmpty())
-                ? extraName.trim()
-                : ((devName != null && !devName.trim().isEmpty()) ? devName.trim() : "");
-        if (candidateName.isEmpty() && prev != null && !prev.name.isEmpty()) {
-            candidateName = prev.name;
-        }
-
-        int rssi = (rawRssi != Short.MIN_VALUE)
-                ? (int) rawRssi
-                : (prev != null ? prev.rssi : -75);
-
-        boolean hasFff0 = hasUuidFff0 || (prev != null && prev.hasServiceFff0);
-        boolean isMatch = Bvm02Protocol.isLikelyBvm02Device(candidateName, null) || hasFff0;
-        String metaPreview = "TYPE=" + deviceTypeStr(devType) + " (Inquiry)";
-
-        boolean isNew = (prev == null);
-        boolean nameNewlyResolved = (prev != null && prev.name.isEmpty() && !candidateName.isEmpty());
-
-        ScannedDevice entry = new ScannedDevice(
-                upperMac,
-                candidateName,
-                rssi,
-                isMatch,
-                hasFff0,
-                metaPreview,
-                SystemClock.elapsedRealtime(),
-                devType,
-                true
-        );
-        scannedMap.put(upperMac, entry);
-
-        if (isNew || nameNewlyResolved) {
-            DiagLogger.log("BLE_DISC", (isNew ? "Inquiry found device: " : "Inquiry resolved name: ")
-                    + "name='" + (candidateName.isEmpty() ? "<unnamed>" : candidateName)
-                    + "' mac=" + upperMac
-                    + " rssi=" + rssi + "dBm"
-                    + " type=" + deviceTypeStr(devType)
-                    + " bvm02Match=" + isMatch
-                    + " via=" + (BluetoothDevice.ACTION_FOUND.equals(action) ? "ACTION_FOUND" : "NAME_CHANGED"));
-        }
-        listener.onScanResultsUpdated(getSortedScanResults());
-    }
-
-    private final BluetoothAdapter.LeScanCallback leScanCallback = new BluetoothAdapter.LeScanCallback() {
-        @Override
-        public void onLeScan(final BluetoothDevice device, final int rssi, final byte[] scanRecord) {
-            if (device == null) return;
-            final String mac;
-            String devName = null;
-            int devType = BluetoothDevice.DEVICE_TYPE_LE;
-            try {
-                mac = device.getAddress();
-                devName = device.getName();
-                devType = device.getType();
-            } catch (Throwable t) {
-                return;
-            }
-            if (mac == null || mac.isEmpty()) return;
-
-            final byte[] recCopy;
-            if (scanRecord != null && scanRecord.length > 0) {
-                int cap = Math.min(scanRecord.length, 62);
-                recCopy = new byte[cap];
-                System.arraycopy(scanRecord, 0, recCopy, 0, cap);
-            } else {
-                recCopy = new byte[0];
-            }
-
-            final String advName = Bvm02Protocol.parseAdvertisedName(recCopy);
-            final String resolvedName = (devName != null && !devName.trim().isEmpty())
-                    ? devName.trim()
-                    : (advName != null ? advName : "");
-            final boolean hasFff0 = Bvm02Protocol.hasAdvertisedServiceFff0(recCopy);
-            final boolean isMatch = Bvm02Protocol.isLikelyBvm02Device(resolvedName, recCopy);
-            final String hexPreview = buildAdvPreview(recCopy);
-            final int finalDevType = devType;
-
-            mainHandler.post(new Runnable() {
-                @Override
-                public void run() {
-                    if (!isScanning) return;
-                    String upperMac = mac.toUpperCase(Locale.US);
-                    boolean isNew = !scannedMap.containsKey(upperMac);
-                    ScannedDevice entry = new ScannedDevice(
-                            upperMac,
-                            resolvedName,
-                            rssi,
-                            isMatch,
-                            hasFff0,
-                            hexPreview,
-                            SystemClock.elapsedRealtime(),
-                            finalDevType,
-                            false
-                    );
-                    scannedMap.put(entry.mac, entry);
-                    if (isNew) {
-                        DiagLogger.log("BLE_SCAN", "Discovered BLE peripheral: name='"
-                                + (resolvedName.isEmpty() ? "<unnamed>" : resolvedName)
-                                + "' mac=" + entry.mac
-                                + " rssi=" + rssi + "dBm"
-                                + " bvm02Match=" + isMatch
-                                + " fff0=" + hasFff0
-                                + " adv=[" + hexPreview + "]");
-                    }
-                    listener.onScanResultsUpdated(getSortedScanResults());
-                }
-            });
         }
     };
 
@@ -472,12 +541,10 @@ public final class BleClient {
             public void run() {
                 refreshAdapterReferences();
                 if (btAdapter == null) {
-                    DiagLogger.log("BLE_SCAN", "Cannot scan: BluetoothAdapter is null.");
                     listener.onScanStateChanged(false, "Bluetooth hardware adapter unavailable.");
                     return;
                 }
                 if (!isAdapterEnabled()) {
-                    DiagLogger.log("BLE_SCAN", "Bluetooth adapter is disabled.");
                     listener.onScanStateChanged(false, "Bluetooth is OFF — enable Bluetooth on head unit.");
                     return;
                 }
@@ -486,111 +553,22 @@ public final class BleClient {
                 }
 
                 scannedMap.clear();
-                usingDiscoveryFallback = false;
-                usingBridgeBackend = false;
                 listener.onScanResultsUpdated(Collections.<ScannedDevice>emptyList());
+                isScanning = true;
+                DiagLogger.log("BLE_SCAN", "Starting BLE active scan via HMG-API @hmgapi-ble (12s)...");
+                listener.onScanStateChanged(true, "Connecting to HMG-API @hmgapi-ble scanner...");
+                mainHandler.removeCallbacks(stopScanTimeoutRunnable);
+                mainHandler.postDelayed(stopScanTimeoutRunnable, SCAN_DURATION_MS + 1500L);
 
-                if (BtStackProbe.getLiveIBluetoothGatt(btAdapter) == null) {
-                    startBridgeScan();
-                    return;
-                }
-
-                executeScanWithCurrentStack();
+                ensureBleSessionAndRun(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!isScanning || bleSession == null || !bleSession.isOpen()) return;
+                        bleSession.startScan();
+                    }
+                });
             }
         });
-    }
-
-    private void startBridgeScan() {
-        isScanning = true;
-        usingBridgeBackend = true;
-        usingDiscoveryFallback = false;
-        DiagLogger.log("BLE_SCAN", "IBluetoothGatt is NULL -> starting direct HCI LE active scan via @bvm02_ble...");
-        listener.onScanStateChanged(true, "Connecting to @bvm02_ble HCI LE scanner...");
-        mainHandler.removeCallbacks(stopScanTimeoutRunnable);
-        mainHandler.postDelayed(stopScanTimeoutRunnable, SCAN_DURATION_MS + 1500L);
-
-        ensureBridgeSessionAndRun(new Runnable() {
-            @Override
-            public void run() {
-                if (!isScanning || !usingBridgeBackend || activeBridgeSession == null) return;
-                activeBridgeSession.sendLine("SCAN_START");
-            }
-        });
-    }
-
-    private void executeScanWithCurrentStack() {
-        if (btAdapter == null || !isAdapterEnabled()) {
-            isScanning = false;
-            listener.onScanStateChanged(false, "Bluetooth is OFF — enable Bluetooth on head unit.");
-            return;
-        }
-
-        DiagLogger.log("BLE_SCAN", "Pre-scan stack check: "
-                + BtStackProbe.checkIBluetoothGattStatus(btAdapter));
-
-        // Step 1: Unfiltered API 19 startLeScan
-        boolean started = false;
-        long t0 = SystemClock.elapsedRealtime();
-        try {
-            started = btAdapter.startLeScan(leScanCallback);
-        } catch (Throwable t) {
-            DiagLogger.log("BLE_SCAN", "startLeScan() threw exception: " + t);
-        }
-        long dtUnfiltered = SystemClock.elapsedRealtime() - t0;
-
-        // Step 2: Try UUID-filtered startLeScan(0xFFF0) if unfiltered returned false
-        if (!started) {
-            long t1 = SystemClock.elapsedRealtime();
-            try {
-                started = btAdapter.startLeScan(new UUID[]{Bvm02Protocol.UUID_SERVICE}, leScanCallback);
-            } catch (Throwable t) {
-                DiagLogger.log("BLE_SCAN", "startLeScan(UUID_SERVICE) threw: " + t);
-            }
-            long dtFiltered = SystemClock.elapsedRealtime() - t1;
-            DiagLogger.log("BLE_SCAN", "startLeScan()=false (" + dtUnfiltered
-                    + "ms), startLeScan(0xFFF0)=" + started + " (" + dtFiltered + "ms)");
-        }
-
-        if (started) {
-            isScanning = true;
-            usingDiscoveryFallback = false;
-            DiagLogger.log("BLE_SCAN", "Started API 19 BluetoothAdapter.startLeScan()");
-            listener.onScanStateChanged(true, "Scanning BLE peripherals via startLeScan (12s)...");
-            mainHandler.removeCallbacks(stopScanTimeoutRunnable);
-            mainHandler.postDelayed(stopScanTimeoutRunnable, SCAN_DURATION_MS);
-            return;
-        }
-
-        // Step 3: Standard Public Dual-Mode Inquiry Fallback (BluetoothAdapter.startDiscovery)
-        ensureDiscoveryReceiverRegistered();
-        try {
-            if (btAdapter.isDiscovering()) {
-                btAdapter.cancelDiscovery();
-            }
-        } catch (Throwable ignored) {}
-
-        boolean discStarted = false;
-        try {
-            discStarted = btAdapter.startDiscovery();
-        } catch (Throwable t) {
-            DiagLogger.log("BLE_DISC", "BluetoothAdapter.startDiscovery() threw: " + t);
-        }
-
-        if (discStarted) {
-            isScanning = true;
-            usingDiscoveryFallback = true;
-            DiagLogger.log("BLE_DISC", "startLeScan() unavailable -> started Dual-Mode BluetoothAdapter.startDiscovery() fallback!");
-            listener.onScanStateChanged(true,
-                    "startLeScan=false -> Scanning via Dual-Mode BT/BLE Inquiry fallback...");
-            mainHandler.removeCallbacks(stopScanTimeoutRunnable);
-            mainHandler.postDelayed(stopScanTimeoutRunnable, DISCOVERY_FALLBACK_DURATION_MS);
-        } else {
-            isScanning = false;
-            usingDiscoveryFallback = false;
-            DiagLogger.log("BLE_SCAN", "Both startLeScan() and startDiscovery() returned false!");
-            listener.onScanStateChanged(false,
-                    "startLeScan & startDiscovery returned false — export BT Diagnostics log.");
-        }
     }
 
     public void stopScan() {
@@ -605,74 +583,81 @@ public final class BleClient {
     private void stopScanInternal(boolean notifyUi) {
         mainHandler.removeCallbacks(stopScanTimeoutRunnable);
         boolean wasScanning = isScanning;
-        boolean wasFallback = usingDiscoveryFallback;
-        boolean wasBridge = usingBridgeBackend;
-
-        if (wasScanning && wasBridge) {
-            pendingBridgeReadyAction = null;
-            if (activeBridgeSession != null && activeBridgeSession.isOpen()) {
-                activeBridgeSession.sendLine("SCAN_STOP");
-                DiagLogger.log("BLE_SCAN", "Stopped @bvm02_ble HCI LE scan.");
-            }
-        } else if (btAdapter != null) {
-            if (wasScanning && !wasFallback) {
-                try {
-                    btAdapter.stopLeScan(leScanCallback);
-                    DiagLogger.log("BLE_SCAN", "Stopped API 19 startLeScan.");
-                } catch (Throwable t) {
-                    DiagLogger.log("BLE_SCAN", "stopLeScan warning: " + t.getMessage());
-                }
-            }
-            try {
-                if (wasFallback || btAdapter.isDiscovering()) {
-                    boolean canceled = btAdapter.cancelDiscovery();
-                    if (wasFallback) {
-                        DiagLogger.log("BLE_DISC", "Stopped startDiscovery() fallback (cancelDiscovery=" + canceled + ").");
-                    }
-                }
-            } catch (Throwable t) {
-                DiagLogger.log("BLE_DISC", "cancelDiscovery warning: " + t.getMessage());
+        isScanning = false;
+        if (wasScanning) {
+            pendingSessionReadyAction = null;
+            if (bleSession != null && bleSession.isOpen()) {
+                bleSession.stopScan();
+                DiagLogger.log("BLE_SCAN", "Stopped @hmgapi-ble scan.");
             }
         }
-
-        isScanning = false;
         if (notifyUi || wasScanning) {
             int bvmCount = 0;
-            int leCount = 0;
             for (ScannedDevice d : scannedMap.values()) {
                 if (d.bvm02Match) bvmCount++;
-                if (d.deviceType == BluetoothDevice.DEVICE_TYPE_LE
-                        || d.deviceType == BluetoothDevice.DEVICE_TYPE_DUAL) {
-                    leCount++;
-                }
             }
-            String modeTag = wasFallback ? "Inquiry fallback finished: " : "Scan finished: ";
-            listener.onScanStateChanged(false, modeTag + bvmCount + " BVM02 match(es), "
-                    + leCount + " LE/Dual, " + scannedMap.size() + " total device(s).");
+            listener.onScanStateChanged(false, "Scan finished: " + bvmCount + " BVM02 match(es), "
+                    + scannedMap.size() + " BLE peripheral(s) seen.");
         }
     }
 
-    private void ensureDiscoveryReceiverRegistered() {
-        if (discoveryReceiverRegistered) return;
-        try {
-            IntentFilter f = new IntentFilter();
-            f.addAction(BluetoothDevice.ACTION_FOUND);
-            f.addAction(BluetoothDevice.ACTION_NAME_CHANGED);
-            f.addAction(BluetoothAdapter.ACTION_DISCOVERY_STARTED);
-            f.addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED);
-            appContext.registerReceiver(discoveryReceiver, f);
-            discoveryReceiverRegistered = true;
-        } catch (Throwable t) {
-            DiagLogger.log("BLE_DISC", "Failed to register discoveryReceiver: " + t.getMessage());
+    private void handleScanStateChanged(boolean scanning) {
+        if (scanning && isScanning) {
+            DiagLogger.log("BLE_SCAN", "@hmgapi-ble LE active scan running (12s)...");
+            listener.onScanStateChanged(true, "Scanning BLE peripherals via @hmgapi-ble (12s)...");
         }
     }
 
-    private void unregisterDiscoveryReceiver() {
-        if (!discoveryReceiverRegistered) return;
-        try {
-            appContext.unregisterReceiver(discoveryReceiver);
-        } catch (Throwable ignored) {}
-        discoveryReceiverRegistered = false;
+    private void handleAdvertisement(Ble.AdvRecord record) {
+        if (!isScanning || record == null || record.mac == null) return;
+        String upperMac = record.mac.trim().toUpperCase(Locale.US);
+        knownAddrTypes.put(upperMac, Integer.valueOf(record.addrType));
+
+        ScannedDevice prev = scannedMap.get(upperMac);
+        byte[] rawAd = record.rawAd != null ? record.rawAd : new byte[0];
+        String advName = record.localName;
+        if (advName == null || advName.trim().isEmpty()) {
+            advName = Bvm02Protocol.parseAdvertisedName(rawAd);
+        }
+        String resolvedName = (advName != null && !advName.trim().isEmpty())
+                ? advName.trim()
+                : (prev != null ? prev.name : "");
+        boolean hasFff0 = record.hasServiceUuid("fff0")
+                || Bvm02Protocol.hasAdvertisedServiceFff0(rawAd)
+                || (prev != null && prev.hasServiceFff0);
+        boolean isMatch = Bvm02Protocol.isLikelyBvm02Device(resolvedName, rawAd) || hasFff0;
+        String hexPreview = buildAdvPreview(rawAd);
+        if (hexPreview.isEmpty() && prev != null) {
+            hexPreview = prev.advHexPreview;
+        }
+
+        boolean isNew = (prev == null);
+        boolean nameNewlyResolved = (prev != null && prev.name.isEmpty() && !resolvedName.isEmpty());
+
+        ScannedDevice entry = new ScannedDevice(
+                upperMac,
+                resolvedName,
+                record.rssi,
+                isMatch,
+                hasFff0,
+                hexPreview,
+                SystemClock.elapsedRealtime(),
+                BluetoothDevice.DEVICE_TYPE_LE,
+                false
+        );
+        scannedMap.put(upperMac, entry);
+
+        if (isNew || nameNewlyResolved) {
+            DiagLogger.log("BLE_SCAN", (isNew ? "Discovered BLE peripheral: " : "Resolved SCAN_RSP name: ")
+                    + "name='" + (resolvedName.isEmpty() ? "<unnamed>" : resolvedName)
+                    + "' mac=" + upperMac
+                    + " addrType=" + (record.addrType == 1 ? "RANDOM" : "PUBLIC")
+                    + " rssi=" + record.rssi + "dBm"
+                    + " bvm02Match=" + isMatch
+                    + " fff0=" + hasFff0
+                    + " adv=[" + hexPreview + "]");
+        }
+        listener.onScanResultsUpdated(getSortedScanResults());
     }
 
     public List<ScannedDevice> getSortedScanResults() {
@@ -682,13 +667,6 @@ public final class BleClient {
             public int compare(ScannedDevice a, ScannedDevice b) {
                 if (a.bvm02Match != b.bvm02Match) {
                     return a.bvm02Match ? -1 : 1;
-                }
-                boolean aLe = (a.deviceType == BluetoothDevice.DEVICE_TYPE_LE
-                        || a.deviceType == BluetoothDevice.DEVICE_TYPE_DUAL);
-                boolean bLe = (b.deviceType == BluetoothDevice.DEVICE_TYPE_LE
-                        || b.deviceType == BluetoothDevice.DEVICE_TYPE_DUAL);
-                if (aLe != bLe) {
-                    return aLe ? -1 : 1;
                 }
                 return Integer.compare(b.rssi, a.rssi);
             }
@@ -703,7 +681,6 @@ public final class BleClient {
         mainHandler.post(new Runnable() {
             @Override
             public void run() {
-                retriedStatus133 = false;
                 connectInternal(sensor);
             }
         });
@@ -716,58 +693,30 @@ public final class BleClient {
             return;
         }
 
-        // Stop LE scan & cancel inquiry discovery before GATT connect
         stopScanInternal(true);
-
-        // Cleanly tear down any previous GATT session & release clientIf / LE handle
         closeGattInternal();
 
         activeSensor = sensor;
+        activeMac = sensor.mac.toUpperCase(Locale.US);
         activeFwVersion = 0.0f;
         activeHwVersion = 0;
         activeRemoteName = sensor.advertisedName;
-        discoverRetryCount = 0;
+        lastReading = null;
         rxAssembler.reset();
 
         final int gen = connGeneration.incrementAndGet();
-
-        if (BtStackProbe.getLiveIBluetoothGatt(btAdapter) == null) {
-            connectViaBridge(gen, sensor);
-            return;
-        }
-
-        usingBridgeBackend = false;
-        final BluetoothDevice remote;
-        try {
-            remote = btAdapter.getRemoteDevice(sensor.mac);
-        } catch (Throwable t) {
-            DiagLogger.log("GATT_ERR", "Invalid Bluetooth MAC '" + sensor.mac + "': " + t.getMessage());
-            updateConnState(ConnState.DISCONNECTED, sensor, "Invalid MAC: " + sensor.mac);
-            return;
-        }
-
-        updateConnState(ConnState.CONNECTING, sensor, "Connecting to " + sensor.getDisplayName() + "...");
-        performConnectGatt(gen, sensor, remote);
-    }
-
-    private void connectViaBridge(final int gen, final SensorConfig sensor) {
-        usingBridgeBackend = true;
-        bridgeServiceReady = false;
-        bridgeCharProps.clear();
-
-        final String upperMac = sensor.mac.toUpperCase(Locale.US);
-        Integer cachedAddrType = bridgeAddrTypes.get(upperMac);
+        final Integer cachedAddrType = knownAddrTypes.get(activeMac);
         final int addrType = (cachedAddrType != null) ? cachedAddrType.intValue() : -1;
 
-        DiagLogger.log("GATT", "Connecting via @bvm02_ble direct HCI/ATT Central to "
-                + upperMac + " [gen=" + gen + ", addrType=" + addrType + "]");
+        DiagLogger.log("GATT", "Connecting via HMG-API @hmgapi-ble to "
+                + activeMac + " [gen=" + gen + ", addrType=" + addrType + ", svc=fff0]");
         updateConnState(ConnState.CONNECTING, sensor, "Connecting to " + sensor.getDisplayName() + "...");
 
-        ensureBridgeSessionAndRun(new Runnable() {
+        ensureBleSessionAndRun(new Runnable() {
             @Override
             public void run() {
-                if (connGeneration.get() != gen || activeBridgeSession == null) return;
-                activeBridgeSession.sendLine("CONNECT " + upperMac + " " + addrType);
+                if (connGeneration.get() != gen || bleSession == null || !bleSession.isOpen()) return;
+                bleSession.connectDevice(activeMac, addrType, "fff0");
             }
         });
 
@@ -777,73 +726,90 @@ public final class BleClient {
                 if (connGeneration.get() == gen
                         && (connState == ConnState.CONNECTING || connState == ConnState.DISCOVERING)) {
                     gattErrorCount++;
-                    DiagLogger.log("GATT_TIMEOUT", "@bvm02_ble connection timed out for " + upperMac);
+                    DiagLogger.log("GATT_TIMEOUT", "@hmgapi-ble connection timed out for " + activeMac);
                     closeGattInternal();
                     updateConnState(ConnState.DISCONNECTED, sensor,
                             "Connection timed out — ensure sensor is in range & phone app is closed");
                 }
             }
-        }, 15000L);
+        }, CONNECT_TIMEOUT_MS);
     }
 
-    private void performConnectGatt(final int gen, final SensorConfig sensor, final BluetoothDevice remote) {
-        if (btAdapter == null || !isAdapterEnabled()) {
-            updateConnState(ConnState.DISCONNECTED, sensor, "Bluetooth is disabled");
-            return;
-        }
-        updateConnState(ConnState.CONNECTING, sensor, "Connecting to " + sensor.getDisplayName() + "...");
-
-        int remType = BluetoothDevice.DEVICE_TYPE_UNKNOWN;
-        int remBond = BluetoothDevice.BOND_NONE;
-        String remKnownName = null;
-        try {
-            remType = remote.getType();
-            remBond = remote.getBondState();
-            remKnownName = remote.getName();
-        } catch (Throwable ignored) {}
-
-        DiagLogger.log("GATT", "Calling API 19 connectGatt(autoConnect=false) to "
-                + sensor.mac + " [gen=" + gen
-                + ", name=" + (remKnownName != null ? remKnownName : "<unknown>")
-                + ", type=" + deviceTypeStr(remType)
-                + ", bond=" + remBond + "] | "
-                + BtStackProbe.checkIBluetoothGattStatus(btAdapter));
-
-        BluetoothGattCallback gattCb = createGattCallback(gen, sensor);
-        try {
-            // Strictly 3-arg connectGatt for Android 4.4.2 API 19 compatibility
-            activeGatt = remote.connectGatt(appContext, false, gattCb);
-        } catch (Throwable t) {
-            gattErrorCount++;
-            DiagLogger.log("GATT_ERR", "connectGatt threw exception: " + t);
-            updateConnState(ConnState.DISCONNECTED, sensor, "connectGatt error: " + t.getMessage());
-            return;
-        }
-
-        if (activeGatt == null) {
-            gattErrorCount++;
-            DiagLogger.log("GATT_ERR", "connectGatt returned null BluetoothGatt! (IBluetoothGatt binder unavailable)");
-            updateConnState(ConnState.DISCONNECTED, sensor,
-                    "connectGatt returned null — export USB log to inspect BT stack");
-            return;
-        }
-
-        DiagLogger.log("GATT", "connectGatt returned instance: "
-                + BtStackProbe.inspectBluetoothGattInstance(activeGatt));
-
-        mainHandler.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                if (connGeneration.get() == gen
-                        && (connState == ConnState.CONNECTING || connState == ConnState.DISCOVERING)) {
-                    gattErrorCount++;
-                    DiagLogger.log("GATT_TIMEOUT", "Connection timed out after "
-                            + (CONNECT_TIMEOUT_MS / 1000L) + "s for " + sensor.mac);
-                    closeGattInternal();
-                    updateConnState(ConnState.DISCONNECTED, sensor, "Connection timed out — ensure sensor is in range & phone app is closed");
-                }
+    private void handleConnectionState(String mac, boolean connected, int handleOrReason) {
+        if (mac == null || !mac.equalsIgnoreCase(activeMac)) return;
+        if (connected) {
+            if (activeSensor != null && connState == ConnState.CONNECTING) {
+                DiagLogger.log("GATT_STATE", "@hmgapi-ble connected mac=" + mac + " handle=0x"
+                        + Integer.toHexString(handleOrReason));
+                updateConnState(ConnState.DISCOVERING, activeSensor, "Connected — discovering 0xFFF0 GATT...");
             }
-        }, CONNECT_TIMEOUT_MS);
+        } else {
+            if (connState != ConnState.DISCONNECTED) {
+                SensorConfig prev = activeSensor;
+                DiagLogger.log("GATT_STATE", "@hmgapi-ble disconnected mac=" + mac
+                        + " reason=0x" + Integer.toHexString(handleOrReason));
+                if (handleOrReason != 0x16) {
+                    gattErrorCount++;
+                }
+                flushLatestToHandoff(prev, "live_disconnect");
+                closeGattInternal();
+                updateConnState(ConnState.DISCONNECTED, prev, "Disconnected");
+            }
+        }
+    }
+
+    private void handleGattReady(String mac, int mtu) {
+        if (activeSensor == null || mac == null || !mac.equalsIgnoreCase(activeMac)) return;
+        if (bleSession != null && bleSession.isOpen()) {
+            // Defense-in-depth: block any writes to firmware OTA characteristic 0xFFF1
+            bleSession.protectCharacteristic(activeMac, "fff1");
+        }
+        if (discoveredCharProps.isEmpty()
+                || (!discoveredCharProps.containsKey(Bvm02Protocol.UUID_READ_VOLTAGE)
+                && !discoveredCharProps.containsKey(Bvm02Protocol.UUID_CMD_WRITE))) {
+            gattErrorCount++;
+            DiagLogger.log("GATT_ERR", "Peripheral " + activeMac + " missing BVM02 service 0xFFF0");
+            SensorConfig prev = activeSensor;
+            closeGattInternal();
+            updateConnState(ConnState.DISCONNECTED, prev, "Peripheral does not expose BVM02 service 0xFFF0");
+            return;
+        }
+
+        gattReady = true;
+        DiagLogger.log("GATT_SVC", "@hmgapi-ble GATT ready on " + activeMac + " (mtu=" + mtu
+                + ", chars=" + discoveredCharProps.size() + ")");
+        updateConnState(ConnState.HANDSHAKING, activeSensor, "Initializing BVM02 GATT channels...");
+        enqueueInitialHandshakeOps(
+                activeSensor,
+                discoveredCharProps.containsKey(Bvm02Protocol.UUID_CMD_NOTIFY),
+                discoveredCharProps.containsKey(Bvm02Protocol.UUID_VERSION_INFO),
+                discoveredCharProps.containsKey(Bvm02Protocol.UUID_DEVICE_NAME),
+                discoveredCharProps.containsKey(Bvm02Protocol.UUID_CMD_WRITE)
+        );
+    }
+
+    private void handleBleError(String mac, String error) {
+        gattErrorCount++;
+        DiagLogger.log("GATT_ERR", "@hmgapi-ble ERR" + (mac != null ? (" @" + mac) : "") + ": " + error);
+        if (isScanning && (mac == null || error.contains("SCAN"))) {
+            isScanning = false;
+            mainHandler.removeCallbacks(stopScanTimeoutRunnable);
+            listener.onScanStateChanged(false, "BLE scan error: " + error);
+            return;
+        }
+        if ((connState == ConnState.CONNECTING || connState == ConnState.DISCOVERING)
+                && (mac == null || mac.equalsIgnoreCase(activeMac))) {
+            SensorConfig prev = activeSensor;
+            closeGattInternal();
+            String msg = error != null && error.contains("TIMEOUT")
+                    ? "Connection timed out — ensure sensor is in range & phone app is closed"
+                    : ("BLE error: " + error);
+            updateConnState(ConnState.DISCONNECTED, prev, msg);
+            return;
+        }
+        if (inflightOp != null) {
+            completeInflightOp();
+        }
     }
 
     public void disconnect() {
@@ -853,6 +819,7 @@ public final class BleClient {
                 SensorConfig prev = activeSensor;
                 DiagLogger.log("GATT", "Manual disconnect requested"
                         + (prev != null ? (" for " + prev.mac) : ""));
+                flushLatestToHandoff(prev, "live_manual_disconnect");
                 closeGattInternal();
                 updateConnState(ConnState.DISCONNECTED, prev, "Disconnected");
             }
@@ -874,12 +841,13 @@ public final class BleClient {
 
     private void shutdownOnMain() {
         stopScanInternal(false);
-        unregisterDiscoveryReceiver();
+        flushLatestToHandoff(activeSensor, "live_shutdown");
         closeGattInternal();
-        if (activeBridgeSession != null) {
-            BtBleBridgeClient.StreamSession s = activeBridgeSession;
-            activeBridgeSession = null;
-            pendingBridgeReadyAction = null;
+        Ble s = bleSession;
+        bleSession = null;
+        sessionOpening = false;
+        pendingSessionReadyAction = null;
+        if (s != null) {
             s.close();
         }
     }
@@ -888,507 +856,39 @@ public final class BleClient {
         connGeneration.incrementAndGet();
         mainHandler.removeCallbacks(pollVoltageRunnable);
         mainHandler.removeCallbacks(opWatchdogRunnable);
+        mainHandler.removeCallbacks(historyPageWatchdogRunnable);
+        cancelHistorySyncInternal(null);
         opQueue.clear();
         inflightOp = null;
-        activeServiceFff0 = null;
         rxAssembler.reset();
 
-        if (bridgeServiceReady || (usingBridgeBackend && connState != ConnState.DISCONNECTED)) {
-            bridgeServiceReady = false;
-            bridgeCharProps.clear();
-            if (activeBridgeSession != null && activeBridgeSession.isOpen()) {
-                activeBridgeSession.sendLine("DISCONNECT");
-                DiagLogger.log("GATT", "@bvm02_ble BLE session disconnected cleanly.");
-            }
-        }
+        boolean wasActive = gattReady || connState != ConnState.DISCONNECTED;
+        String macToDrop = activeMac;
+        gattReady = false;
+        discoveredCharProps.clear();
 
-        if (activeGatt != null) {
-            BluetoothGatt g = activeGatt;
-            activeGatt = null;
-            try {
-                g.disconnect();
-            } catch (Throwable ignored) {}
-            try {
-                g.close();
-                DiagLogger.log("GATT", "BluetoothGatt closed cleanly (clientIf slot released).");
-            } catch (Throwable t) {
-                DiagLogger.log("GATT_WARN", "BluetoothGatt.close() warning: " + t.getMessage());
-            }
+        if (wasActive && bleSession != null && bleSession.isOpen() && !macToDrop.isEmpty()) {
+            bleSession.disconnectDevice(macToDrop);
+            DiagLogger.log("GATT", "@hmgapi-ble disconnected " + macToDrop + " cleanly.");
         }
     }
 
-    // ================= @bvm02_ble DIRECT HCI/ATT BRIDGE CLIENT =================
-
-    private void ensureBridgeSessionAndRun(final Runnable onReady) {
-        if (activeBridgeSession != null && activeBridgeSession.isOpen()) {
-            onReady.run();
-            return;
-        }
-        pendingBridgeReadyAction = onReady;
-        if (activeBridgeSession != null) {
-            return; // Handshake already in progress
-        }
-
-        final BtBleBridgeClient.StreamSession[] holder = new BtBleBridgeClient.StreamSession[1];
-        BtBleBridgeClient.StreamSession session = BtBleBridgeClient.openStreamSession(
-                new BtBleBridgeClient.StreamListener() {
-                    @Override
-                    public void onSessionReady(final String bannerLine) {
-                        mainHandler.post(new Runnable() {
-                            @Override
-                            public void run() {
-                                if (activeBridgeSession != holder[0]) return;
-                                DiagLogger.log("BT_BRIDGE", "@bvm02_ble stream active: " + bannerLine);
-                                Runnable r = pendingBridgeReadyAction;
-                                pendingBridgeReadyAction = null;
-                                if (r != null) {
-                                    r.run();
-                                }
-                            }
-                        });
-                    }
-
-                    @Override
-                    public void onSessionLine(final String line) {
-                        mainHandler.post(new Runnable() {
-                            @Override
-                            public void run() {
-                                if (activeBridgeSession != holder[0]) return;
-                                handleBridgeLine(line);
-                            }
-                        });
-                    }
-
-                    @Override
-                    public void onSessionClosed(final String reason) {
-                        mainHandler.post(new Runnable() {
-                            @Override
-                            public void run() {
-                                if (activeBridgeSession != holder[0]) return;
-                                activeBridgeSession = null;
-                                pendingBridgeReadyAction = null;
-                                bridgeServiceReady = false;
-                                bridgeCharProps.clear();
-                                DiagLogger.log("BT_BRIDGE", "@bvm02_ble stream closed: " + reason);
-                                if (isScanning && usingBridgeBackend) {
-                                    isScanning = false;
-                                    mainHandler.removeCallbacks(stopScanTimeoutRunnable);
-                                    listener.onScanStateChanged(false,
-                                            "@bvm02_ble unavailable (" + reason + ") — reboot head unit after mod install.");
-                                }
-                                if (usingBridgeBackend && connState != ConnState.DISCONNECTED) {
-                                    SensorConfig prev = activeSensor;
-                                    closeGattInternal();
-                                    updateConnState(ConnState.DISCONNECTED, prev,
-                                            "BLE bridge closed (" + reason + ")");
-                                }
-                            }
-                        });
-                    }
-                });
-        holder[0] = session;
-        activeBridgeSession = session;
-    }
-
-    private void handleBridgeLine(String line) {
-        if (line == null || line.isEmpty()) return;
-
-        if (line.startsWith("SCAN_STATE ")) {
-            String rest = line.substring("SCAN_STATE ".length()).trim();
-            if ("1".equals(rest)) {
-                if (isScanning && usingBridgeBackend) {
-                    DiagLogger.log("BLE_SCAN", "@bvm02_ble HCI LE active scan running (12s)...");
-                    listener.onScanStateChanged(true, "Scanning BLE peripherals via @bvm02_ble HCI LE (12s)...");
-                }
-            } else if (rest.startsWith("0 ") && isScanning && usingBridgeBackend) {
-                String err = rest.substring(2).trim();
-                isScanning = false;
-                mainHandler.removeCallbacks(stopScanTimeoutRunnable);
-                DiagLogger.log("BLE_SCAN", "@bvm02_ble scan failed: " + err);
-                listener.onScanStateChanged(false, "BLE scan error (" + err + ") — check BT Diagnostics.");
-            }
-            return;
-        }
-
-        if (line.startsWith("ADV ")) {
-            if (!isScanning || !usingBridgeBackend) return;
-            String[] parts = line.split("\\s+");
-            if (parts.length < 5) return;
-            String upperMac = parts[1].toUpperCase(Locale.US);
-            int addrType = 0;
-            int rssi = -75;
-            try { addrType = Integer.parseInt(parts[2]); } catch (NumberFormatException ignored) {}
-            try { rssi = Integer.parseInt(parts[3]); } catch (NumberFormatException ignored) {}
-            byte[] recCopy = decodeHexOrEmpty(parts[4]);
-
-            bridgeAddrTypes.put(upperMac, Integer.valueOf(addrType));
-            ScannedDevice prev = scannedMap.get(upperMac);
-            String advName = Bvm02Protocol.parseAdvertisedName(recCopy);
-            String resolvedName = (advName != null && !advName.trim().isEmpty())
-                    ? advName.trim()
-                    : (prev != null ? prev.name : "");
-            boolean hasFff0 = Bvm02Protocol.hasAdvertisedServiceFff0(recCopy)
-                    || (prev != null && prev.hasServiceFff0);
-            boolean isMatch = Bvm02Protocol.isLikelyBvm02Device(resolvedName, recCopy) || hasFff0;
-            String hexPreview = buildAdvPreview(recCopy);
-            if (hexPreview.isEmpty() && prev != null) {
-                hexPreview = prev.advHexPreview;
-            }
-
-            boolean isNew = (prev == null);
-            boolean nameNewlyResolved = (prev != null && prev.name.isEmpty() && !resolvedName.isEmpty());
-
-            ScannedDevice entry = new ScannedDevice(
-                    upperMac,
-                    resolvedName,
-                    rssi,
-                    isMatch,
-                    hasFff0,
-                    hexPreview,
-                    SystemClock.elapsedRealtime(),
-                    BluetoothDevice.DEVICE_TYPE_LE,
-                    false
-            );
-            scannedMap.put(upperMac, entry);
-
-            if (isNew || nameNewlyResolved) {
-                DiagLogger.log("BLE_SCAN", (isNew ? "Discovered BLE peripheral: " : "Resolved SCAN_RSP name: ")
-                        + "name='" + (resolvedName.isEmpty() ? "<unnamed>" : resolvedName)
-                        + "' mac=" + upperMac
-                        + " addrType=" + (addrType == 1 ? "RANDOM" : "PUBLIC")
-                        + " rssi=" + rssi + "dBm"
-                        + " bvm02Match=" + isMatch
-                        + " fff0=" + hasFff0
-                        + " adv=[" + hexPreview + "]");
-            }
-            listener.onScanResultsUpdated(getSortedScanResults());
-            return;
-        }
-
-        if (line.startsWith("CONN_STATE ")) {
-            String[] parts = line.split("\\s+");
-            if (parts.length < 3) return;
-            String st = parts[1];
-            if ("DISCOVERING".equals(st)) {
-                if (usingBridgeBackend && activeSensor != null && connState == ConnState.CONNECTING) {
-                    DiagLogger.log("GATT_STATE", "@bvm02_ble connected (" + line + ")");
-                    updateConnState(ConnState.DISCOVERING, activeSensor, "Connected — discovering GATT services...");
-                }
-            } else if ("DISCONNECTED".equals(st)) {
-                if (usingBridgeBackend && connState != ConnState.DISCONNECTED) {
-                    SensorConfig prev = activeSensor;
-                    DiagLogger.log("GATT_STATE", "@bvm02_ble disconnected: " + line);
-                    if (!line.contains("reason=USER_REQUESTED") && !line.contains("reason=CANCELED")) {
-                        gattErrorCount++;
-                    }
-                    closeGattInternal();
-                    String msg = line.contains("CONNECT_TIMEOUT")
-                            ? "Connection timed out — ensure sensor is in range & phone app is closed"
-                            : (line.contains("MISSING_SERVICE_FFF0")
-                                    ? "Peripheral does not expose BVM02 service 0xFFF0"
-                                    : "Disconnected");
-                    updateConnState(ConnState.DISCONNECTED, prev, msg);
-                }
-            }
-            return;
-        }
-
-        if (line.startsWith("GATT_SVC ") || line.startsWith("GATT_CHAR ")) {
-            DiagLogger.log("GATT_TABLE", "@bvm02_ble " + line);
-            return;
-        }
-
-        if (line.startsWith("GATT_READY ")) {
-            if (!usingBridgeBackend || activeSensor == null) return;
-            String[] parts = line.split("\\s+");
-            String specCsv = (parts.length >= 3) ? parts[2] : "";
-            bridgeCharProps.clear();
-            bridgeCharProps.putAll(parseGattReadySpecs(specCsv));
-            bridgeServiceReady = true;
-            DiagLogger.log("GATT_SVC", "@bvm02_ble GATT table ready on " + activeSensor.mac + ": [" + specCsv + "]");
-
-            updateConnState(ConnState.HANDSHAKING, activeSensor, "Initializing BVM02 GATT channels...");
-            enqueueInitialHandshakeOps(
-                    activeSensor,
-                    bridgeCharProps.containsKey(Bvm02Protocol.UUID_CMD_NOTIFY),
-                    bridgeCharProps.containsKey(Bvm02Protocol.UUID_VERSION_INFO),
-                    bridgeCharProps.containsKey(Bvm02Protocol.UUID_DEVICE_NAME),
-                    bridgeCharProps.containsKey(Bvm02Protocol.UUID_CMD_WRITE)
-            );
-            return;
-        }
-
-        if (line.startsWith("OP_OK ")) {
-            String[] parts = line.split("\\s+");
-            if (parts.length >= 3) {
-                String kind = parts[1];
-                UUID uuid = expandShortUuid(parts[2]);
-                if ("READ_CHAR".equals(kind)) {
-                    byte[] data = decodeHexOrEmpty(parts.length >= 4 ? parts[3] : "-");
-                    rxReadCount++;
-                    if (activeSensor != null && uuid != null) {
-                        handleCharacteristicReadData(activeSensor, uuid, data);
-                    }
-                } else if ("WRITE_CHAR".equals(kind)) {
-                    txWriteCount++;
-                }
-            }
-            completeInflightOp();
-            return;
-        }
-
-        if (line.startsWith("OP_ERR ")) {
-            gattErrorCount++;
-            DiagLogger.log("GATT_ERR", "@bvm02_ble " + line);
-            completeInflightOp();
-            return;
-        }
-
-        if (line.startsWith("CHAR_NOTIFY ")) {
-            String[] parts = line.split("\\s+");
-            if (parts.length >= 3 && activeSensor != null) {
-                UUID uuid = expandShortUuid(parts[1]);
-                if (Bvm02Protocol.UUID_CMD_NOTIFY.equals(uuid)) {
-                    byte[] data = decodeHexOrEmpty(parts[2]);
-                    rxNotifyCount++;
-                    handleCharacteristicNotification(activeSensor, uuid, data);
-                }
-            }
-            return;
-        }
-
-        if (line.startsWith("ERR ")) {
-            gattErrorCount++;
-            DiagLogger.log("GATT_ERR", "@bvm02_ble " + line);
-        }
-    }
-
-    private BluetoothGattCallback createGattCallback(final int gen, final SensorConfig sensor) {
-        return new BluetoothGattCallback() {
-            @Override
-            public void onConnectionStateChange(final BluetoothGatt gatt, final int status, final int newState) {
-                mainHandler.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (gen != connGeneration.get()) {
-                            try { gatt.close(); } catch (Throwable ignored) {}
-                            return;
-                        }
-                        DiagLogger.log("GATT_STATE", "onConnectionStateChange: status=" + status
-                                + " newState=" + newState + " (" + gattConnStateStr(newState) + ") mac=" + sensor.mac);
-
-                        if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                            updateConnState(ConnState.DISCOVERING, sensor, "Connected — discovering GATT services...");
-                            discoverRetryCount = 0;
-                            triggerServiceDiscovery(gatt, gen);
-                        } else {
-                            boolean canRetry133 = (status == 133 && !retriedStatus133);
-                            closeGattInternal();
-                            if (canRetry133) {
-                                retriedStatus133 = true;
-                                DiagLogger.log("GATT_RETRY", "Broadcom GATT status 133 on initial connect; retrying once in 650ms...");
-                                updateConnState(ConnState.CONNECTING, sensor, "Retrying GATT handshake (status 133)...");
-                                mainHandler.postDelayed(new Runnable() {
-                                    @Override
-                                    public void run() {
-                                        connectInternal(sensor);
-                                    }
-                                }, 650L);
-                            } else {
-                                if (status != BluetoothGatt.GATT_SUCCESS) {
-                                    gattErrorCount++;
-                                }
-                                String reason = (status == BluetoothGatt.GATT_SUCCESS)
-                                        ? "Disconnected"
-                                        : ("Disconnected (GATT status " + status + ")");
-                                updateConnState(ConnState.DISCONNECTED, sensor, reason);
-                            }
-                        }
-                    }
-                });
-            }
-
-            @Override
-            public void onServicesDiscovered(final BluetoothGatt gatt, final int status) {
-                mainHandler.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (gen != connGeneration.get()) return;
-                        DiagLogger.log("GATT_SVC", "onServicesDiscovered: status=" + status);
-                        if (status != BluetoothGatt.GATT_SUCCESS) {
-                            gattErrorCount++;
-                            closeGattInternal();
-                            updateConnState(ConnState.DISCONNECTED, sensor, "Service discovery failed (status " + status + ")");
-                            return;
-                        }
-                        handleServicesDiscovered(gatt, gen, sensor);
-                    }
-                });
-            }
-
-            @Override
-            public void onDescriptorWrite(final BluetoothGatt gatt, final BluetoothGattDescriptor descriptor, final int status) {
-                mainHandler.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (gen != connGeneration.get()) return;
-                        DiagLogger.log("GATT_DESC", "onDescriptorWrite: uuid="
-                                + (descriptor != null ? descriptor.getUuid() : "null") + " status=" + status);
-                        completeInflightOp();
-                    }
-                });
-            }
-
-            @Override
-            public void onCharacteristicRead(final BluetoothGatt gatt,
-                                             final BluetoothGattCharacteristic characteristic,
-                                             final int status) {
-                final UUID uuid = characteristic != null ? characteristic.getUuid() : null;
-                final byte[] data = copyBytes(characteristic != null ? characteristic.getValue() : null);
-                mainHandler.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (gen != connGeneration.get()) return;
-                        if (status == BluetoothGatt.GATT_SUCCESS && uuid != null) {
-                            rxReadCount++;
-                            handleCharacteristicReadData(sensor, uuid, data);
-                        } else {
-                            gattErrorCount++;
-                            DiagLogger.log("GATT_READ", "Read failed on " + uuid + " status=" + status);
-                        }
-                        completeInflightOp();
-                    }
-                });
-            }
-
-            @Override
-            public void onCharacteristicWrite(final BluetoothGatt gatt,
-                                              final BluetoothGattCharacteristic characteristic,
-                                              final int status) {
-                final UUID uuid = characteristic != null ? characteristic.getUuid() : null;
-                mainHandler.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (gen != connGeneration.get()) return;
-                        if (status == BluetoothGatt.GATT_SUCCESS) {
-                            txWriteCount++;
-                        } else {
-                            gattErrorCount++;
-                            DiagLogger.log("GATT_WRITE", "Write failed on " + uuid + " status=" + status);
-                        }
-                        completeInflightOp();
-                    }
-                });
-            }
-
-            @Override
-            public void onCharacteristicChanged(final BluetoothGatt gatt,
-                                                final BluetoothGattCharacteristic characteristic) {
-                final UUID uuid = characteristic != null ? characteristic.getUuid() : null;
-                if (!Bvm02Protocol.UUID_CMD_NOTIFY.equals(uuid)) {
-                    return;
-                }
-                final byte[] data = copyBytes(characteristic.getValue());
-                mainHandler.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (gen != connGeneration.get()) return;
-                        rxNotifyCount++;
-                        handleCharacteristicNotification(sensor, uuid, data);
-                    }
-                });
-            }
-        };
-    }
-
-    private void triggerServiceDiscovery(final BluetoothGatt gatt, final int gen) {
-        mainHandler.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                if (gen != connGeneration.get() || activeGatt != gatt) return;
-                boolean ok = false;
-                try {
-                    ok = gatt.discoverServices();
-                } catch (Throwable t) {
-                    DiagLogger.log("GATT_ERR", "discoverServices threw: " + t.getMessage());
-                }
-                DiagLogger.log("GATT_SVC", "Called gatt.discoverServices() -> " + ok);
-                if (!ok) {
-                    gattErrorCount++;
-                    closeGattInternal();
-                    updateConnState(ConnState.DISCONNECTED, activeSensor, "discoverServices() failed");
-                }
-            }
-        }, 180L); // Short settle delay helps Broadcom KitKat GATT service discovery stability
-    }
-
-    private void handleServicesDiscovered(BluetoothGatt gatt, int gen, SensorConfig sensor) {
-        List<BluetoothGattService> services = gatt.getServices();
-        int count = services != null ? services.size() : 0;
-        DiagLogger.log("GATT_SVC", "Discovered " + count + " GATT service(s) on " + sensor.mac);
-
-        if (count == 0 && discoverRetryCount < 2) {
-            discoverRetryCount++;
-            DiagLogger.log("GATT_SVC", "Empty service list; retrying discoverServices (#" + discoverRetryCount + ")...");
-            triggerServiceDiscovery(gatt, gen);
-            return;
-        }
-
-        if (services != null) {
-            for (BluetoothGattService s : services) {
-                StringBuilder csb = new StringBuilder();
-                List<BluetoothGattCharacteristic> chars = s.getCharacteristics();
-                if (chars != null) {
-                    for (BluetoothGattCharacteristic c : chars) {
-                        if (csb.length() > 0) csb.append(", ");
-                        csb.append(shortUuid(c.getUuid())).append("(props=0x")
-                                .append(Integer.toHexString(c.getProperties())).append(')');
-                    }
-                }
-                DiagLogger.log("GATT_TABLE", "Service " + shortUuid(s.getUuid()) + " -> [" + csb + "]");
-            }
-        }
-
-        activeServiceFff0 = gatt.getService(Bvm02Protocol.UUID_SERVICE);
-        if (activeServiceFff0 == null) {
-            gattErrorCount++;
-            DiagLogger.log("GATT_ERR", "Primary BVM02 service 0xFFF0 not found on peripheral!");
-            closeGattInternal();
-            updateConnState(ConnState.DISCONNECTED, sensor, "Peripheral does not expose BVM02 service 0xFFF0");
-            return;
-        }
-
-        updateConnState(ConnState.HANDSHAKING, sensor, "Initializing BVM02 GATT channels...");
-        enqueueInitialHandshakeOps(
-                sensor,
-                activeServiceFff0.getCharacteristic(Bvm02Protocol.UUID_CMD_NOTIFY) != null,
-                activeServiceFff0.getCharacteristic(Bvm02Protocol.UUID_VERSION_INFO) != null,
-                activeServiceFff0.getCharacteristic(Bvm02Protocol.UUID_DEVICE_NAME) != null,
-                activeServiceFff0.getCharacteristic(Bvm02Protocol.UUID_CMD_WRITE) != null
-        );
-    }
+    // ================= HANDSHAKE, LIVE POLLING & HISTORY SYNC =================
 
     private void enqueueInitialHandshakeOps(SensorConfig sensor,
                                             boolean hasNotifyFff4,
                                             boolean hasVersionFff1,
                                             boolean hasNameFff6,
                                             boolean hasWriteFff3) {
-        // 1. Enable notifications on 0xFFF4
         if (hasNotifyFff4) {
             enqueueOp(new GattOp(OpKind.ENABLE_NOTIFY, Bvm02Protocol.UUID_CMD_NOTIFY, null, "Enable 0xFFF4 Notify"));
         }
-
-        // 2. Read firmware & hardware version on 0xFFF1 (strictly READ-ONLY)
         if (hasVersionFff1) {
             enqueueOp(new GattOp(OpKind.READ_CHAR, Bvm02Protocol.UUID_VERSION_INFO, null, "Read 0xFFF1 Version"));
         }
-
-        // 3. Read remote UTF-8 name on 0xFFF6 if present
         if (hasNameFff6) {
             enqueueOp(new GattOp(OpKind.READ_CHAR, Bvm02Protocol.UUID_DEVICE_NAME, null, "Read 0xFFF6 Name"));
         }
-
-        // 4. Sync local wall-clock time (Cmd 0x01, non-MTU mode) and verify PIN (Cmd 0x36)
         if (hasWriteFff3) {
             enqueueCommandFrames(Bvm02Protocol.buildSyncTimeCmd(System.currentTimeMillis(), false), "Cmd 0x01 SyncTime");
             if (Bvm02Protocol.isValidPin(sensor.pin)) {
@@ -1396,7 +896,6 @@ public final class BleClient {
             }
         }
 
-        // 5. Immediate initial voltage read on 0xFFF2, then start 1.5s live polling loop
         enqueueVoltageRead();
         mainHandler.removeCallbacks(pollVoltageRunnable);
         mainHandler.postDelayed(pollVoltageRunnable, VOLTAGE_POLL_INTERVAL_MS);
@@ -1413,6 +912,176 @@ public final class BleClient {
         });
     }
 
+    /**
+     * Triggers an incremental download of stored 2-minute BVM02 voltage history over the active
+     * GATT session (Cmd 0x02 for FW &lt; 2.0, Cmd 0x30 for FW &gt;= 2.0) and persists it to
+     * {@link Bvm02HandoffStore} for Home Assistant ingestion.
+     */
+    public void requestHistorySync() {
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (!isGattTransportReady() || activeSensor == null) {
+                    listener.onHistorySyncProgress(activeSensor, false, 0, 0, "Connect to a BVM02 sensor first");
+                    return;
+                }
+                if (!discoveredCharProps.containsKey(Bvm02Protocol.UUID_CMD_WRITE)
+                        || !discoveredCharProps.containsKey(Bvm02Protocol.UUID_CMD_NOTIFY)) {
+                    listener.onHistorySyncProgress(activeSensor, false, 0, 0, "Sensor missing 0xFFF3/0xFFF4 command channel");
+                    return;
+                }
+                if (historySyncInProgress) {
+                    return;
+                }
+                startHistorySyncInternal();
+            }
+        });
+    }
+
+    private void startHistorySyncInternal() {
+        historySyncInProgress = true;
+        historyUseV2 = (activeFwVersion >= 2.0f);
+        historySyncNowMs = System.currentTimeMillis();
+        historyPagesRequested = 0;
+        historyPagesLoggedRaw = 0;
+        collectedHistory.clear();
+        pendingV1Slots.clear();
+        activeV1Slot = null;
+        activeV2Index = 0;
+
+        long watermarkMs = handoffStore.getLastHistoryEpochMs();
+        if (!historyUseV2) {
+            pendingV1Slots.addAll(Bvm02Protocol.planHistoryV1Pages(
+                    watermarkMs, historySyncNowMs, TimeZone.getDefault(),
+                    MAX_HISTORY_PAGES_PER_SYNC, MAX_HISTORY_DAYS_BACK));
+            if (pendingV1Slots.isEmpty()) {
+                finishHistorySyncInternal("History already up to date");
+                return;
+            }
+            DiagLogger.log("BVM02_HIST", "Starting Cmd 0x02 history sync: " + pendingV1Slots.size()
+                    + " hour page(s) since watermark=" + watermarkMs);
+            listener.onHistorySyncProgress(activeSensor, true, 0, pendingV1Slots.size(),
+                    "Syncing " + pendingV1Slots.size() + "h of 24/7 BVM02 history...");
+        } else {
+            DiagLogger.log("BVM02_HIST", "Starting Cmd 0x30 history sync (FW v"
+                    + String.format(Locale.US, "%.2f", activeFwVersion) + ")");
+            listener.onHistorySyncProgress(activeSensor, true, 0, 0, "Syncing 24/7 BVM02 history (v2)...");
+        }
+        requestNextHistoryPage();
+    }
+
+    private void requestNextHistoryPage() {
+        if (!historySyncInProgress || !isGattTransportReady()) {
+            return;
+        }
+        if (!historyUseV2) {
+            if (pendingV1Slots.isEmpty() || historyPagesRequested >= MAX_HISTORY_PAGES_PER_SYNC) {
+                finishHistorySyncInternal(null);
+                return;
+            }
+            activeV1Slot = pendingV1Slots.remove(0);
+            historyPagesRequested++;
+            byte[] cmd = Bvm02Protocol.buildGetHistoryV1Cmd(activeV1Slot.daysAgo, activeV1Slot.hour);
+            enqueueCommandFrames(cmd, "Cmd 0x02 Hist d=" + activeV1Slot.daysAgo + " h=" + activeV1Slot.hour);
+        } else {
+            if (historyPagesRequested >= MAX_HISTORY_PAGES_PER_SYNC) {
+                finishHistorySyncInternal(null);
+                return;
+            }
+            historyPagesRequested++;
+            byte[] cmd = Bvm02Protocol.buildGetHistoryV2Cmd(activeV2Index);
+            enqueueCommandFrames(cmd, "Cmd 0x30 Hist idx=" + activeV2Index);
+        }
+        mainHandler.removeCallbacks(historyPageWatchdogRunnable);
+        mainHandler.postDelayed(historyPageWatchdogRunnable, HISTORY_PAGE_TIMEOUT_MS);
+    }
+
+    private final Runnable historyPageWatchdogRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!historySyncInProgress) return;
+            DiagLogger.log("BVM02_HIST", "Page timeout on page #" + historyPagesRequested + "; advancing.");
+            if (historyUseV2) {
+                finishHistorySyncInternal("History v2 sync stopped on timeout");
+            } else {
+                requestNextHistoryPage();
+            }
+        }
+    };
+
+    private void handleHistoryFrame(Bvm02Protocol.DecodedFrame f) {
+        if (!historySyncInProgress) return;
+        mainHandler.removeCallbacks(historyPageWatchdogRunnable);
+
+        if (historyPagesLoggedRaw < 3) {
+            historyPagesLoggedRaw++;
+            DiagLogger.log("BVM02_HIST", String.format(Locale.US,
+                    "RX history page #%d cmd=0x%02X len=%d crcOk=%s raw=[%s]",
+                    historyPagesRequested, f.cmd, f.payload.length, f.checksumValid, f.rawHex));
+        }
+
+        boolean is24V = activeSensor != null && activeSensor.resolveIs24V(lastHardware24V);
+        if (f.cmd == Bvm02Protocol.CMD_GET_HISTORY_V1 && !historyUseV2) {
+            int reqD = activeV1Slot != null ? activeV1Slot.daysAgo : 0;
+            int reqH = activeV1Slot != null ? activeV1Slot.hour : 0;
+            Bvm02Protocol.HistoryPage page = Bvm02Protocol.parseHistoryV1Response(
+                    f, reqD, reqH, historySyncNowMs, TimeZone.getDefault(), is24V);
+            collectedHistory.addAll(page.samples);
+            requestNextHistoryPage();
+        } else if (f.cmd == Bvm02Protocol.CMD_GET_HISTORY_V2 && historyUseV2) {
+            Bvm02Protocol.HistoryPage page = Bvm02Protocol.parseHistoryV2Response(
+                    f, activeV2Index, historySyncNowMs, is24V);
+            collectedHistory.addAll(page.samples);
+            activeV2Index = page.nextRecordIndex;
+            if (page.endOfHistory) {
+                finishHistorySyncInternal(null);
+            } else {
+                requestNextHistoryPage();
+            }
+        }
+    }
+
+    private void finishHistorySyncInternal(String customSummary) {
+        mainHandler.removeCallbacks(historyPageWatchdogRunnable);
+        historySyncInProgress = false;
+        activeV1Slot = null;
+        pendingV1Slots.clear();
+
+        // Include the latest live reading (with temperature!) alongside historical points
+        if (lastReading != null) {
+            boolean is24V = activeSensor != null && activeSensor.resolveIs24V(lastHardware24V);
+            int chgCv = is24V ? 2640 : 1320;
+            collectedHistory.add(new Bvm02Protocol.HistorySample(
+                    System.currentTimeMillis(),
+                    lastReading.centivolts,
+                    lastReading.centivolts >= chgCv,
+                    lastReading.hasTemp,
+                    lastReading.tempCelsius));
+        }
+
+        Bvm02HandoffStore.MergeResult merged = handoffStore.mergeHistorySamples(collectedHistory);
+        collectedHistory.clear();
+        writeHandoffLatest(activeSensor, merged.totalCount, merged.addedCount, merged.newestEpochMs, "ui_sync");
+
+        String msg = customSummary != null
+                ? customSummary
+                : ("Synced +" + merged.addedCount + " pts (" + merged.totalCount + " stored for HA)");
+        DiagLogger.log("BVM02_HIST", "History sync complete: " + msg);
+        listener.onHistorySyncProgress(activeSensor, false, merged.addedCount, merged.totalCount, msg);
+    }
+
+    private void cancelHistorySyncInternal(String reason) {
+        mainHandler.removeCallbacks(historyPageWatchdogRunnable);
+        boolean wasRunning = historySyncInProgress;
+        historySyncInProgress = false;
+        activeV1Slot = null;
+        pendingV1Slots.clear();
+        collectedHistory.clear();
+        if (wasRunning && reason != null) {
+            listener.onHistorySyncProgress(activeSensor, false, 0, 0, reason);
+        }
+    }
+
     private void enqueueCommandFrames(byte[] fullFrame, String label) {
         List<byte[]> chunks = Bvm02Protocol.splitIntoBleChunks(fullFrame, Bvm02Protocol.BLE_ATT_DEFAULT_PAYLOAD);
         for (int i = 0; i < chunks.size(); i++) {
@@ -1422,24 +1091,14 @@ public final class BleClient {
     }
 
     private boolean isGattTransportReady() {
-        if (usingBridgeBackend) {
-            return bridgeServiceReady && activeBridgeSession != null && activeBridgeSession.isOpen();
-        }
-        return activeGatt != null && activeServiceFff0 != null;
-    }
-
-    private boolean hasCharacteristicOnActiveSession(UUID uuid) {
-        if (usingBridgeBackend) {
-            return bridgeServiceReady && bridgeCharProps.containsKey(uuid);
-        }
-        return activeServiceFff0 != null && activeServiceFff0.getCharacteristic(uuid) != null;
+        return gattReady && bleSession != null && bleSession.isOpen() && !activeMac.isEmpty();
     }
 
     private void enqueueVoltageRead() {
         if (!isGattTransportReady()) return;
-        if (!hasCharacteristicOnActiveSession(Bvm02Protocol.UUID_READ_VOLTAGE)) return;
+        if (!discoveredCharProps.containsKey(Bvm02Protocol.UUID_READ_VOLTAGE)) return;
+        if (historySyncInProgress) return; // Pause 0xFFF2 polling briefly during history burst
 
-        // Avoid stacking duplicate 0xFFF2 reads if one is already queued
         for (GattOp op : opQueue) {
             if (op.kind == OpKind.READ_CHAR && Bvm02Protocol.UUID_READ_VOLTAGE.equals(op.charUuid)) {
                 return;
@@ -1492,91 +1151,42 @@ public final class BleClient {
         }
 
         GattOp op = opQueue.remove(0);
-        if (usingBridgeBackend) {
-            if (!bridgeCharProps.containsKey(op.charUuid)) {
-                pumpNextOp();
-                return;
-            }
-            inflightOp = op;
-            String u4 = shortHexUuid(op.charUuid);
-            if (op.kind == OpKind.ENABLE_NOTIFY) {
-                DiagLogger.log("GATT_OP", op.label + " -> @bvm02_ble ENABLE_NOTIFY " + u4);
-                activeBridgeSession.sendLine("ENABLE_NOTIFY " + u4);
-            } else if (op.kind == OpKind.READ_CHAR) {
-                activeBridgeSession.sendLine("READ_CHAR " + u4);
-            } else if (op.kind == OpKind.WRITE_CHAR) {
-                String hex = Bvm02Protocol.bytesToHex(op.writePayload).replace(" ", "");
-                DiagLogger.log("GATT_TX", op.label + " (" + op.writePayload.length + "B): "
-                        + Bvm02Protocol.bytesToHex(op.writePayload) + " -> @bvm02_ble");
-                activeBridgeSession.sendLine("WRITE_CHAR " + u4 + " " + hex);
-            }
-            mainHandler.removeCallbacks(opWatchdogRunnable);
-            mainHandler.postDelayed(opWatchdogRunnable, GATT_OP_TIMEOUT_MS);
+        if (!discoveredCharProps.containsKey(op.charUuid)) {
+            pumpNextOp();
             return;
         }
-
-        BluetoothGattCharacteristic ch = activeServiceFff0.getCharacteristic(op.charUuid);
-        if (ch == null) {
+        // Extra safety check: never allow writes to 0xFFF1 (firmware OTA)
+        if (op.kind == OpKind.WRITE_CHAR && Bvm02Protocol.UUID_VERSION_INFO.equals(op.charUuid)) {
+            DiagLogger.log("GATT_ERR", "Blocked write to read-only characteristic 0xFFF1");
             pumpNextOp();
             return;
         }
 
         inflightOp = op;
-        boolean started = false;
-        boolean expectsCallback = true;
-
-        try {
-            if (op.kind == OpKind.ENABLE_NOTIFY) {
-                boolean notifySet = activeGatt.setCharacteristicNotification(ch, true);
-                BluetoothGattDescriptor cccd = ch.getDescriptor(Bvm02Protocol.UUID_CCCD);
-                if (cccd == null) {
-                    List<BluetoothGattDescriptor> descs = ch.getDescriptors();
-                    if (descs != null && descs.size() == 1) {
-                        cccd = descs.get(0);
-                    }
-                }
-                if (notifySet && cccd != null) {
-                    int props = ch.getProperties();
-                    byte[] val = ((props & BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0
-                            && (props & BluetoothGattCharacteristic.PROPERTY_NOTIFY) == 0)
-                            ? BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
-                            : BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE;
-                    cccd.setValue(val);
-                    started = activeGatt.writeDescriptor(cccd);
-                    DiagLogger.log("GATT_OP", op.label + " -> writeDescriptor=" + started);
-                } else {
-                    DiagLogger.log("GATT_OP", op.label + " -> setCharacteristicNotification=" + notifySet + " (no CCCD write needed)");
-                    started = notifySet;
-                    expectsCallback = false;
-                }
-            } else if (op.kind == OpKind.READ_CHAR) {
-                started = activeGatt.readCharacteristic(ch);
-            } else if (op.kind == OpKind.WRITE_CHAR) {
-                int props = ch.getProperties();
-                if ((props & BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) {
-                    ch.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
-                } else if ((props & BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
-                    ch.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
-                }
-                ch.setValue(op.writePayload);
-                started = activeGatt.writeCharacteristic(ch);
-                DiagLogger.log("GATT_TX", op.label + " (" + op.writePayload.length + "B): "
-                        + Bvm02Protocol.bytesToHex(op.writePayload) + " -> " + started);
-            }
-        } catch (Throwable t) {
-            gattErrorCount++;
-            DiagLogger.log("GATT_ERR", op.label + " threw: " + t.getMessage());
-            started = false;
+        String u4 = shortHexUuid(op.charUuid);
+        boolean sent = false;
+        if (op.kind == OpKind.ENABLE_NOTIFY) {
+            DiagLogger.log("GATT_OP", op.label + " -> @hmgapi-ble ENABLE_NOTIFY " + u4);
+            sent = bleSession.enableNotifications(activeMac, u4);
+        } else if (op.kind == OpKind.READ_CHAR) {
+            sent = bleSession.readCharacteristic(activeMac, u4);
+        } else if (op.kind == OpKind.WRITE_CHAR) {
+            Integer propsObj = discoveredCharProps.get(op.charUuid);
+            int props = propsObj != null ? propsObj.intValue() : 0x08;
+            boolean withRsp = (props & 0x08) != 0 || (props & 0x04) == 0;
+            DiagLogger.log("GATT_TX", op.label + " (" + op.writePayload.length + "B): "
+                    + Bvm02Protocol.bytesToHex(op.writePayload) + " -> @hmgapi-ble");
+            sent = bleSession.writeCharacteristic(activeMac, u4, op.writePayload, withRsp);
         }
 
-        if (!started || !expectsCallback) {
-            if (!started) gattErrorCount++;
+        if (!sent) {
+            gattErrorCount++;
             inflightOp = null;
             pumpNextOp();
-        } else {
-            mainHandler.removeCallbacks(opWatchdogRunnable);
-            mainHandler.postDelayed(opWatchdogRunnable, GATT_OP_TIMEOUT_MS);
+            return;
         }
+        mainHandler.removeCallbacks(opWatchdogRunnable);
+        mainHandler.postDelayed(opWatchdogRunnable, GATT_OP_TIMEOUT_MS);
     }
 
     // ================= DATA DISPATCH =================
@@ -1588,6 +1198,8 @@ public final class BleClient {
                 DiagLogger.log("GATT_READ", "0xFFF2 returned malformed payload: " + Bvm02Protocol.bytesToHex(data));
                 return;
             }
+            lastReading = reading;
+            lastHardware24V = reading.hardwareIs24V;
             if (connState != ConnState.STREAMING) {
                 updateConnState(ConnState.STREAMING, sensor, "Live: " + sensor.getDisplayName());
             }
@@ -1610,6 +1222,11 @@ public final class BleClient {
                     reading.hasTemp,
                     is24V
             );
+            long nowEl = SystemClock.elapsedRealtime();
+            if (lastHandoffWriteElapsedMs == 0L || (nowEl - lastHandoffWriteElapsedMs) >= 60_000L) {
+                lastHandoffWriteElapsedMs = nowEl;
+                flushLatestToHandoff(sensor, "live_ui");
+            }
             listener.onRealtimeVoltage(sensor, reading, is24V, soc, health);
         } else if (Bvm02Protocol.UUID_VERSION_INFO.equals(uuid)) {
             Bvm02Protocol.VersionInfo ver = Bvm02Protocol.parseVersionInfo(data);
@@ -1633,10 +1250,16 @@ public final class BleClient {
 
     private void handleCharacteristicNotification(SensorConfig sensor, UUID uuid, byte[] data) {
         if (!Bvm02Protocol.UUID_CMD_NOTIFY.equals(uuid)) return;
-        DiagLogger.log("GATT_NOTIFY", shortUuid(uuid) + " (" + data.length + "B): " + Bvm02Protocol.bytesToHex(data));
+        if (!historySyncInProgress) {
+            DiagLogger.log("GATT_NOTIFY", shortUuid(uuid) + " (" + data.length + "B): " + Bvm02Protocol.bytesToHex(data));
+        }
 
         List<Bvm02Protocol.DecodedFrame> frames = rxAssembler.feed(data);
         for (Bvm02Protocol.DecodedFrame f : frames) {
+            if (f.cmd == Bvm02Protocol.CMD_GET_HISTORY_V1 || f.cmd == Bvm02Protocol.CMD_GET_HISTORY_V2) {
+                handleHistoryFrame(f);
+                continue;
+            }
             DiagLogger.log("BVM02_RX", String.format(Locale.US,
                     "Frame cmd=0x%02X payloadLen=%d crcOk=%s raw=[%s]",
                     f.cmd, f.payload.length, f.checksumValid, f.rawHex));
@@ -1654,12 +1277,48 @@ public final class BleClient {
         }
     }
 
+    private void flushLatestToHandoff(SensorConfig sensor, String source) {
+        if (sensor == null || lastReading == null) return;
+        Bvm02HandoffStore.LatestSnapshot prev = handoffStore.readLatest();
+        int total = prev != null ? prev.historySamplesTotal : 0;
+        long lastHistMs = prev != null ? prev.lastHistoryEpochMs : 0L;
+        writeHandoffLatest(sensor, total, 0, lastHistMs, source);
+    }
+
+    private void writeHandoffLatest(SensorConfig sensor, int totalHist, int addedHist, long lastHistMs, String source) {
+        if (sensor == null) return;
+        Bvm02Protocol.RealtimeReading r = lastReading;
+        boolean is24V = sensor.resolveIs24V(r != null && r.hardwareIs24V);
+        int cv = r != null ? r.centivolts : 0;
+        int soc = cv > 0 ? Bvm02Protocol.computeStateOfChargePercent(cv, is24V) : 0;
+        String status = cv > 0 ? Bvm02Protocol.classifyVoltageStatus(cv, is24V).label : "";
+        long nowMs = System.currentTimeMillis();
+        handoffStore.writeLatest(new Bvm02HandoffStore.LatestSnapshot(
+                sensor.mac,
+                sensor.getDisplayName(),
+                activeFwVersion,
+                activeHwVersion,
+                cv,
+                soc,
+                status,
+                r != null && r.hasTemp,
+                r != null ? r.tempCelsius : 0,
+                is24V,
+                nowMs,
+                addedHist > 0 ? nowMs : (handoffStore.readLatest() != null ? handoffStore.readLatest().syncedAtMs : nowMs),
+                lastHistMs,
+                totalHist,
+                addedHist,
+                source
+        ));
+    }
+
     private void updateConnState(ConnState st, SensorConfig sensor, String message) {
         this.connState = st;
         listener.onConnectionStateChanged(st, sensor, message);
     }
 
-    // ================= FORMATTING HELPERS =================
+    // ================= FORMATTING & UUID HELPERS =================
 
     private static byte[] copyBytes(byte[] src) {
         if (src == null || src.length == 0) return new byte[0];
@@ -1782,16 +1441,6 @@ public final class BleClient {
             case BluetoothDevice.DEVICE_TYPE_LE: return "LE(2)";
             case BluetoothDevice.DEVICE_TYPE_DUAL: return "DUAL(3)";
             default: return "TYPE_" + t;
-        }
-    }
-
-    private static String gattConnStateStr(int s) {
-        switch (s) {
-            case BluetoothProfile.STATE_DISCONNECTED: return "STATE_DISCONNECTED";
-            case BluetoothProfile.STATE_CONNECTING: return "STATE_CONNECTING";
-            case BluetoothProfile.STATE_CONNECTED: return "STATE_CONNECTED";
-            case BluetoothProfile.STATE_DISCONNECTING: return "STATE_DISCONNECTING";
-            default: return "STATE_" + s;
         }
     }
 }

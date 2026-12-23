@@ -378,7 +378,7 @@ public final class BtStackProbe {
         // 4. HMG-API read-only root snapshot (/proc/<bt_pid>/maps, /proc/<bt_pid>/fd, HMG-API log, HAL dirs, init.*.rc)
         Set<String> mappedSoPaths = probeRootProcessMapsAndHal();
 
-        // 5. Live @bvm02_ble hook bridge inside com.android.bluetooth (live Broadcom LMP/HCI LE capabilities & JNI bridge)
+        // 5. Live HMG-API native @hmgapi-ble central inside com.android.bluetooth
         probeLiveBluetoothHookBridge();
 
         // 6. /system/etc/bluetooth/bt_stack.conf + /system/app/Bluetooth.apk boolean config & Dalvik bytecode X-ray
@@ -399,31 +399,31 @@ public final class BtStackProbe {
     }
 
     private static void probeLiveBluetoothHookBridge() {
-        DiagLogger.log("BT_PROBE", "[5/9] Live @bvm02_ble Hook Bridge inside com.android.bluetooth:");
+        DiagLogger.log("BT_PROBE", "[5/9] Live HMG-API Native BLE Central (@hmgapi-ble inside com.android.bluetooth):");
+        Boolean ownerBle = hmgapi.client.Ble.ownerSwitchState();
+        DiagLogger.log("BT_HOOK", "  HMG-API owner BLE switch: " + (ownerBle != null ? ownerBle : "unknown"));
         BtBleBridgeClient.BridgeResponse ping = BtBleBridgeClient.sendCommand("PING");
         if (!ping.connected) {
-            DiagLogger.log("BT_HOOK", "  @bvm02_ble PING unavailable (" + ping.error
-                    + ") — reboot head unit if hooks.jar was newly added or updated.");
+            DiagLogger.log("BT_HOOK", "  @hmgapi-ble PING unavailable (" + ping.error
+                    + ") — enable Bluetooth LE (testing) in HMG-API settings.");
             return;
         }
         for (int i = 0; i < ping.lines.size(); i++) {
             DiagLogger.log("BT_HOOK", "  PING: " + redactMacOctets(ping.lines.get(i)));
         }
 
-        BtBleBridgeClient.BridgeResponse bridgeSt = BtBleBridgeClient.sendCommand("BRIDGE_STATUS");
+        BtBleBridgeClient.BridgeResponse bridgeSt = BtBleBridgeClient.sendCommand("STATUS");
         if (bridgeSt.connected) {
             for (int i = 0; i < bridgeSt.lines.size(); i++) {
                 DiagLogger.log("BT_HOOK", "  " + redactMacOctets(bridgeSt.lines.get(i)));
             }
         }
 
-        BtBleBridgeClient.BridgeResponse caps = BtBleBridgeClient.sendCommand("CAPS");
-        if (!caps.connected) {
-            DiagLogger.log("BT_HOOK", "  @bvm02_ble CAPS err: " + caps.error);
-            return;
-        }
-        for (int i = 0; i < caps.lines.size(); i++) {
-            DiagLogger.log("BT_HOOK", "  " + redactMacOctets(caps.lines.get(i)));
+        BtBleBridgeClient.BridgeResponse sessions = BtBleBridgeClient.sendCommand("SESSIONS");
+        if (sessions.connected) {
+            for (int i = 0; i < sessions.lines.size(); i++) {
+                DiagLogger.log("BT_HOOK", "  " + redactMacOctets(sessions.lines.get(i)));
+            }
         }
     }
 

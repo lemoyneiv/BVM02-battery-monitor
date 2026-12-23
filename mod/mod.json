@@ -1,20 +1,32 @@
 {
   "id": "bvm02-gen5w",
   "name": "BVM02 Battery Monitor",
-  "version": "0.3.0",
-  "hmgapi": ">=1.0.0",
+  "version": "0.4.0",
+  "hmgapi": ">=2.0.0",
   "authors": ["lemoyneiv"],
   "license": "AGPL-3.0",
-  "description": "Connect to LNEX BVM02 12V/24V Bluetooth LE battery monitors directly from Gen5W head units. Live voltage, state-of-charge, temperature, session graph, up to 4 saved sensors, and USB diagnostics.",
+  "description": "Connect to LNEX BVM02 12V/24V Bluetooth LE battery monitors via HMG-API's native BLE central (@hmgapi-ble). Live voltage, SoC, temperature, automatic drive-start 24/7 flash history sync (Cmd 0x02/0x30) for Home Assistant, up to 4 saved sensors, and USB diagnostics.",
   "live": true,
-  "hooks": {
-    "jar": "hooks.jar",
-    "entry": "bvm02.hook.BtHookEntry"
+  "ble": {
+    "central": true
+  },
+  "vehicle": {
+    "read": [
+      "hv.ready",
+      "gear.park"
+    ]
   },
   "apps": [
     { "package": "bvm02.app", "apk": "app/Bvm02Monitor.apk" }
   ],
   "services": [
+    {
+      "name": "starter",
+      "script": "svc/start.sh",
+      "user": "system",
+      "start": "android",
+      "restart": false
+    },
     {
       "name": "reboot",
       "script": "svc/reboot.sh",
@@ -52,5 +64,9 @@
         "icon_disabled_night": "icons/tile_disabled.png"
       }
     ]
+  },
+  "logs": {
+    "tags": ["BVM02Gen5W", "BVM02Sync"],
+    "match": ["[bvm02-gen5w]"]
   }
 }

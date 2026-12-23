@@ -51,9 +51,9 @@ else
     echo "BTPID_WARN: com.android.bluetooth process maps unavailable (btpid=$btpid)"
 fi
 
-logcat -d -s HMG-API:V BVM02Hook:V 2>/dev/null | while IFS= read -r hline; do
+logcat -d -s HMG-API:V BVM02Gen5W:V BVM02Sync:V 2>/dev/null | while IFS= read -r hline; do
     case "$hline" in
-        *bvm02-gen5w*|*BVM02Hook*|*@bvm02_ble*)
+        *bvm02-gen5w*|*hmgapi-ble*|*BVM02Sync*|*BVM02Gen5W*|*BleCentral*)
             echo "HMGLOG: $hline"
             ;;
     esac

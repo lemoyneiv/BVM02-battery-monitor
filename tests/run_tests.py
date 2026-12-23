@@ -18,16 +18,24 @@ from pathlib import Path
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-SDK_DIR = Path(os.environ.get("ANDROID_HOME", str(BASE_DIR.parent / "tools" / "android-sdk"))).resolve()
+SDK_DIR = Path(os.environ.get("ANDROID_HOME", "/opt/android-sdk")).resolve()
+if not (SDK_DIR / "platforms" / "android-19" / "android.jar").is_file():
+    SDK_DIR = (BASE_DIR.parent / "tools" / "android-sdk").resolve()
 ANDROID_JAR = SDK_DIR / "platforms" / "android-19" / "android.jar"
-BUILD_TOOLS = SDK_DIR / "build-tools" / "30.0.3"
+_bt_root = SDK_DIR / "build-tools"
+_bt_cands = sorted(
+    [p for p in _bt_root.iterdir() if p.is_dir() and (p / "dexdump").is_file() and (p / "aapt").is_file()],
+    reverse=True,
+) if _bt_root.is_dir() else []
+BUILD_TOOLS = _bt_cands[0] if _bt_cands else (SDK_DIR / "build-tools" / "30.0.3")
+
+HMGAPI_DIR = Path(os.environ.get("HMGAPI_DIR", str(BASE_DIR.parent / "HMG-API"))).resolve()
+HMGAPI_SDK = Path(os.environ.get("HMGAPI_SDK", str(HMGAPI_DIR / "out" / "sdk"))).resolve()
+HMGAPI_CLIENT_JAR = HMGAPI_SDK / "lib" / "hmgapi-client.jar"
 
 APK_PATH = BASE_DIR / "build" / "Bvm02Monitor.apk"
 DEX_PATH = BASE_DIR / "build" / "dex" / "classes.dex"
 CLASSES_DIR = BASE_DIR / "build" / "classes"
-HOOK_STUBS_DIR = BASE_DIR / "build" / "hook-stubs"
-HOOK_CLASSES_DIR = BASE_DIR / "build" / "hook-classes"
-HOOK_JAR_PATH = BASE_DIR / "build" / "mod" / "hooks.jar"
 DIST_DIR = BASE_DIR / "dist"
 
 
@@ -52,18 +60,20 @@ def test_clean_build() -> None:
     out = run_cmd([str(BASE_DIR / "build.sh")])
     if "BUILD SUCCESSFUL!" not in out:
         fail("build.sh did not report BUILD SUCCESSFUL!")
-    if not APK_PATH.is_file() or not DEX_PATH.is_file() or not HOOK_JAR_PATH.is_file():
-        fail("Expected build/Bvm02Monitor.apk, build/dex/classes.dex, and build/mod/hooks.jar to exist")
-    print(f"  [OK] Built {APK_PATH.name} ({APK_PATH.stat().st_size:,} bytes) + {HOOK_JAR_PATH.name} ({HOOK_JAR_PATH.stat().st_size:,} bytes)")
+    if not APK_PATH.is_file() or not DEX_PATH.is_file():
+        fail("Expected build/Bvm02Monitor.apk and build/dex/classes.dex to exist")
+    if (BASE_DIR / "build" / "mod" / "hooks.jar").exists():
+        fail("v0.4.0 must NOT build or bundle legacy hooks.jar (uses HMG-API native @hmgapi-ble)")
+    print(f"  [OK] Built pure-Java {APK_PATH.name} ({APK_PATH.stat().st_size:,} bytes)")
 
 
 def test_java_unit_suite() -> None:
     step("2. Host JVM Unit Tests (Bvm02UnitTests)")
     with tempfile.TemporaryDirectory() as tmp:
         test_src = BASE_DIR / "tests" / "Bvm02UnitTests.java"
-        cp_compile = os.pathsep.join([str(ANDROID_JAR), str(CLASSES_DIR), str(HOOK_CLASSES_DIR), str(HOOK_STUBS_DIR)])
+        cp_compile = os.pathsep.join([str(ANDROID_JAR), str(HMGAPI_CLIENT_JAR), str(CLASSES_DIR)])
         run_cmd(["javac", "--release", "8", "-cp", cp_compile, "-d", tmp, str(test_src)])
-        cp_run = os.pathsep.join([tmp, str(CLASSES_DIR), str(HOOK_CLASSES_DIR), str(HOOK_STUBS_DIR), str(ANDROID_JAR)])
+        cp_run = os.pathsep.join([tmp, str(CLASSES_DIR), str(HMGAPI_CLIENT_JAR), str(ANDROID_JAR)])
         out = run_cmd(["java", "-cp", cp_run, "Bvm02UnitTests", str(DEX_PATH)])
         print(out.strip())
 
@@ -95,6 +105,10 @@ def _audit_dex_against_api19(dex_path: Path, label: str, allowed_parent_prefixes
     defined_in_dex = set(
         re.findall(r"Class descriptor\s*:\s*'L([a-zA-Z0-9_/$]+);'", dump)
     )
+    for req_cls in ("hmgapi/client/Ble", "hmgapi/client/HmgApi", "bvm02/app/Bvm02SyncService", "bvm02/app/Bvm02HandoffStore"):
+        if req_cls not in defined_in_dex:
+            fail(f"[{label}] Expected bundled class L{req_cls}; in classes.dex!")
+
     for pfx in allowed_parent_prefixes:
         leaked = sorted(c for c in defined_in_dex if c.startswith(pfx))
         if leaked:
@@ -133,27 +147,18 @@ def _audit_dex_against_api19(dex_path: Path, label: str, allowed_parent_prefixes
 
     print(
         f"  [OK] [{label}] Verified all {len(external_calls)} external SDK method invocations across "
-        f"{len(referenced_classes)} classes against API-19 android.jar"
+        f"{len(referenced_classes)} classes against API-19 android.jar (+ hmgapi.client.Ble/HmgApi bundled)"
     )
 
 
 def test_dex_header_and_api19_symbols() -> None:
-    step("3. Dalvik DEX 035 Header & API-19 Symbol Compatibility Audit (APK + hooks.jar)")
+    step("3. Dalvik DEX 035 Header & API-19 Symbol Compatibility Audit (APK)")
     with zipfile.ZipFile(APK_PATH, "r") as zf:
         dex_entries = [n for n in zf.namelist() if n.endswith(".dex")]
         if dex_entries != ["classes.dex"]:
             fail(f"Expected single classes.dex in APK, found {dex_entries}")
     print("  [OK] APK single-DEX layout verified (no multidex)")
     _audit_dex_against_api19(DEX_PATH, "APK classes.dex")
-
-    with zipfile.ZipFile(HOOK_JAR_PATH, "r") as hz:
-        hook_dex_entries = [n for n in hz.namelist() if n.endswith(".dex")]
-        if hook_dex_entries != ["classes.dex"]:
-            fail(f"Expected single classes.dex in hooks.jar, found {hook_dex_entries}")
-        with tempfile.TemporaryDirectory() as tmp:
-            hook_dex = Path(tmp) / "hook_classes.dex"
-            hook_dex.write_bytes(hz.read("classes.dex"))
-            _audit_dex_against_api19(hook_dex, "hooks.jar classes.dex", allowed_parent_prefixes=("hmgapi/hook/",))
 
 
 def _load_javap_hierarchy(seed_classes_dot, jar_classes):
@@ -288,57 +293,25 @@ def test_apk_alignment_and_v1_signature() -> None:
 
     with zipfile.ZipFile(APK_PATH, "r") as zf:
         apk_entries = set(zf.namelist())
-        for req_so in ("lib/armeabi-v7a/libbvm02_ble.so", "lib/armeabi/libbvm02_ble.so"):
-            if req_so not in apk_entries:
-                fail(f"APK missing required ARMv7 JNI library entry: {req_so}")
-        so_bytes = zf.read("lib/armeabi-v7a/libbvm02_ble.so")
-        if so_bytes[:7] != b"\x7fELF\x01\x01\x01":
-            fail("libbvm02_ble.so is not an ELF32 LSB shared library")
-        e_type = int.from_bytes(so_bytes[16:18], "little")
-        e_machine = int.from_bytes(so_bytes[18:20], "little")
-        if e_type != 3 or e_machine != 40:
-            fail(f"libbvm02_ble.so expected ET_DYN(3)/EM_ARM(40), got type={e_type} machine={e_machine}")
-
-        # Verify PT_DYNAMIC contains SysV DT_HASH (tag=4), mandatory for Android 4.4 KitKat /system/bin/linker
-        e_phoff = int.from_bytes(so_bytes[28:32], "little")
-        e_phentsize = int.from_bytes(so_bytes[42:44], "little")
-        e_phnum = int.from_bytes(so_bytes[44:46], "little")
-        has_sysv_dt_hash = False
-        for idx in range(e_phnum):
-            poff = e_phoff + idx * e_phentsize
-            p_type = int.from_bytes(so_bytes[poff : poff + 4], "little")
-            if p_type == 2:  # PT_DYNAMIC
-                dyn_off = int.from_bytes(so_bytes[poff + 4 : poff + 8], "little")
-                dyn_sz = int.from_bytes(so_bytes[poff + 16 : poff + 20], "little")
-                for doff in range(dyn_off, dyn_off + dyn_sz, 8):
-                    d_tag = int.from_bytes(so_bytes[doff : doff + 4], "little", signed=True)
-                    if d_tag == 0:
-                        break
-                    if d_tag == 4:  # DT_HASH (SysV)
-                        has_sysv_dt_hash = True
-        if not has_sysv_dt_hash:
-            fail("libbvm02_ble.so is missing SysV DT_HASH (tag=4) required by Android 4.4 KitKat linker!")
-
-        for sym in (
-            b"Java_bvm02_hook_BtNativeBridge_nativeInit",
-            b"Java_bvm02_hook_BtNativeBridge_nativeSetState",
-            b"Java_bvm02_hook_BtNativeBridge_nativeGetStat",
-            b"Java_bvm02_hook_BtNativeBridge_nativeShutdown",
-        ):
-            if sym not in so_bytes:
-                fail(f"libbvm02_ble.so missing required JNI export {sym.decode('ascii')}")
-    print(f"  [OK] ARMv7 JNI libbvm02_ble.so ({len(so_bytes):,} bytes) ELF32 EM_ARM, SysV DT_HASH & JNI exports verified")
+        native_libs = [e for e in apk_entries if e.startswith("lib/") and e.endswith(".so")]
+        if native_libs:
+            fail(f"v0.4.0 APK should be pure Java (no legacy JNI libs), found: {native_libs}")
+    print("  [OK] Pure-Java APK verified (zero legacy JNI libraries)")
 
 
 def test_distribution_archives_and_hmg_signature() -> None:
     step("5. HMG-API & NEMESIS Distribution Archives + ECDSA Signature Verification")
     mod_meta = json.loads((BASE_DIR / "mod" / "mod.json").read_text(encoding="utf-8"))
     ver_str = mod_meta["version"]
-    hooks_cfg = mod_meta.get("hooks", {})
-    if hooks_cfg.get("jar") != "hooks.jar" or hooks_cfg.get("entry") != "bvm02.hook.BtHookEntry":
-        fail(f"Expected hooks.jar / bvm02.hook.BtHookEntry in mod.json, got {hooks_cfg}")
-    if "points" in hooks_cfg:
-        fail("v0.1.6 mod.json must NOT define hooks.points so HMG-API Live.sync can late-load cleanly!")
+    if "hooks" in mod_meta:
+        fail(f"v0.4.0 mod.json must NOT declare legacy hooks (uses HMG-API native @hmgapi-ble): {mod_meta['hooks']}")
+    if mod_meta.get("ble", {}).get("central") is not True:
+        fail(f"Expected ble.central=true in mod.json, got {mod_meta.get('ble')}")
+    if mod_meta.get("hmgapi") != ">=2.0.0":
+        fail(f"Expected hmgapi='>=2.0.0' in mod.json, got {mod_meta.get('hmgapi')!r}")
+    svc_names = {s.get("name") for s in mod_meta.get("services", []) if isinstance(s, dict)}
+    if "starter" not in svc_names:
+        fail(f"Expected background starter service in mod.json, got {svc_names}")
 
     expected_zips = [
         f"bvm02-gen5w-v{ver_str}.hmgapi.zip",
@@ -354,10 +327,12 @@ def test_distribution_archives_and_hmg_signature() -> None:
     hmg_zip = DIST_DIR / f"bvm02-gen5w-v{ver_str}.hmgapi.zip"
     with zipfile.ZipFile(hmg_zip, "r") as zf:
         names = set(zf.namelist())
+        if "hooks.jar" in names:
+            fail(".hmgapi.zip must NOT bundle legacy hooks.jar")
         required = {
             "mod.json",
-            "hooks.jar",
             "open.sh",
+            "svc/start.sh",
             "svc/btprobe.sh",
             "svc/screenshot.sh",
             "svc/reboot.sh",
@@ -409,34 +384,16 @@ def test_distribution_archives_and_hmg_signature() -> None:
         if "NEMESIS.data" not in zf.namelist() or "packages/hmgapi.bvm02-gen5w.zip" not in zf.namelist():
             fail("nemesis-usb.zip missing NEMESIS.data or packages/hmgapi.bvm02-gen5w.zip")
 
-    sdk_jar = DIST_DIR / f"gen5w-ble-client-v{ver_str}.jar"
-    if not sdk_jar.is_file() or sdk_jar.stat().st_size == 0:
-        fail(f"Missing standalone Gen5W BLE Client SDK JAR: {sdk_jar}")
-    with zipfile.ZipFile(sdk_jar, "r") as sz:
-        sdk_names = set(sz.namelist())
-        for req_cls in ("gen5w/ble/Gen5wBleClient.class", "gen5w/ble/Gen5wBleAdvRecord.class"):
-            if req_cls not in sdk_names:
-                fail(f"Standalone SDK JAR missing {req_cls}")
-        for entry in sdk_names:
-            if entry.endswith(".class"):
-                if not entry.startswith("gen5w/ble/"):
-                    fail(f"Unexpected non-SDK class in {sdk_jar.name}: {entry}")
-                raw_cls = sz.read(entry)
-                if b"bvm02/app" in raw_cls or b"bvm02/hook" in raw_cls:
-                    fail(f"Standalone SDK class {entry} must have zero coupling to bvm02.*!")
-
     print(
-        f"  [OK] All 4 dist/*v{ver_str}*.zip archives, standalone {sdk_jar.name}, "
-        f"& HMG-API ECDSA P-256 signature verified (uuid={uuid_str})"
+        f"  [OK] All 4 dist/*v{ver_str}*.zip archives & HMG-API ECDSA P-256 signature verified (uuid={uuid_str})"
     )
 
 
-
 def test_shell_scripts_and_flash_safety() -> None:
-    step("6. mksh/Toolbox Script Audit, Zero-eMMC-Flash Check & Terminology Guardrails")
+    step("6. mksh/Toolbox Script Audit, Flash-Wear Check & Terminology Guardrails")
     sh_files = sorted((BASE_DIR / "mod").rglob("*.sh"))
-    if len(sh_files) < 3:
-        fail("Expected at least 3 shell scripts under mod/")
+    if len(sh_files) < 4:
+        fail("Expected at least 4 shell scripts under mod/ (open.sh + svc/*.sh)")
 
     banned_sh_regex = re.compile(
         r"\b(awk|sed|head|tail|cut|tr|wc|find|sort|stat|timeout|seq|printf|dirname|basename|readlink|nohup)\b"
@@ -459,14 +416,19 @@ def test_shell_scripts_and_flash_safety() -> None:
         if not os.access(sh, os.X_OK):
             fail(f"Shell script {sh} is not executable (chmod +x)")
 
-    hmg_checker = Path("/tmp/HMG-API/tools/check-scripts.sh")
-    if hmg_checker.is_file() and shutil.which("bash"):
-        run_cmd(["bash", str(hmg_checker), *(str(p) for p in sh_files)])
+    for hmg_checker in (
+        HMGAPI_SDK / "bin" / "check-scripts.sh",
+        HMGAPI_DIR / "tools" / "check-scripts.sh",
+        Path("/tmp/HMG-API/tools/check-scripts.sh"),
+    ):
+        if hmg_checker.is_file() and shutil.which("bash"):
+            run_cmd(["bash", str(hmg_checker), *(str(p) for p in sh_files)])
+            break
 
     print(f"  [OK] Verified {len(sh_files)} mod shell scripts for Android 4.4 mksh + toolbox compatibility")
 
     # Verify Java & XML source guardrails:
-    # 1. No /data file logging (getFilesDir, getCacheDir, openFileOutput, SQLiteDatabase)
+    # 1. No continuous /data file logging (only discrete bounded Bvm02HandoffStore writes allowed)
     # 2. No writes to characteristic 0xFFF1 (UUID_VERSION_INFO)
     # 3. No "Android Auto" string in app/ sources or resources
     forbidden_java_tokens = [
@@ -489,17 +451,11 @@ def test_shell_scripts_and_flash_safety() -> None:
             if "OpKind.WRITE_CHAR, Bvm02Protocol.UUID_VERSION_INFO" in content:
                 fail(f"CRITICAL: Forbidden write to firmware characteristic 0xFFF1 in {src_file}")
 
-    for hook_src in sorted((BASE_DIR / "hook" / "src").rglob("*.java")):
-        h_text = hook_src.read_text(encoding="utf-8")
-        for tok in forbidden_java_tokens + ["FileOutputStream", "FileWriter", "pokeNative", "enableGatt", "enableRadio", "com.broadcom.bt"]:
-            if tok in h_text:
-                fail(f"Forbidden write or unsafe call '{tok}' found in read-only hook source {hook_src}")
-
     manifest_xml = (BASE_DIR / "app" / "AndroidManifest.xml").read_text(encoding="utf-8")
     if "com.broadcom.bt" in manifest_xml:
         fail("AndroidManifest.xml must NOT link com.broadcom.bt on Telechips mbox Gen5W firmware!")
 
-    # Verify version consistency across mod.json, AndroidManifest.xml, activity_main.xml, app & hook constants
+    # Verify version consistency across mod.json, AndroidManifest.xml, activity_main.xml, and Bvm02Protocol
     expected_ver = json.loads((BASE_DIR / "mod" / "mod.json").read_text(encoding="utf-8"))["version"]
     if f'android:versionName="{expected_ver}"' not in manifest_xml:
         fail(f"AndroidManifest.xml versionName does not match mod.json version {expected_ver}")
@@ -509,13 +465,11 @@ def test_shell_scripts_and_flash_safety() -> None:
     proto_java = (BASE_DIR / "app" / "src" / "bvm02" / "app" / "Bvm02Protocol.java").read_text(encoding="utf-8")
     if f'APP_VERSION = "{expected_ver}"' not in proto_java:
         fail(f"Bvm02Protocol.APP_VERSION does not match {expected_ver}")
-    hook_entry_java = (BASE_DIR / "hook" / "src" / "bvm02" / "hook" / "BtHookEntry.java").read_text(encoding="utf-8")
-    if f'HOOK_VERSION = "{expected_ver}"' not in hook_entry_java:
-        fail(f"BtHookEntry.HOOK_VERSION does not match {expected_ver}")
 
     for critical_src in [
         BASE_DIR / "app" / "src" / "bvm02" / "app" / "BleClient.java",
         BASE_DIR / "app" / "src" / "bvm02" / "app" / "MainActivity.java",
+        BASE_DIR / "app" / "src" / "bvm02" / "app" / "Bvm02SyncService.java",
     ]:
         c_text = critical_src.read_text(encoding="utf-8")
         for unsafe_tok in ["enableGatt", "enableRadio", "disableRadio", "BluetoothRadioManager", "BroadcomGattEnabler"]:
@@ -523,7 +477,7 @@ def test_shell_scripts_and_flash_safety() -> None:
                 fail(f"CRITICAL Gen5W safety violation: found '{unsafe_tok}' in {critical_src}")
 
     print(
-        f"  [OK] Zero internal eMMC logging, version sync (v{expected_ver}), read-only hook/0xFFF1, "
+        f"  [OK] Bounded flash safety, version sync (v{expected_ver}), 0xFFF1 OTA guard, "
         "system_server mbox safety, and UI terminology checks passed"
     )
 

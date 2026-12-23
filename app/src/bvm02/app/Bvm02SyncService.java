@@ -13,7 +13,10 @@ import android.util.Log;
 import hmgapi.client.Ble;
 import hmgapi.client.HmgApi;
 
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -21,6 +24,7 @@ import java.util.TimeZone;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Lightweight, zero-parked-drain background sync service for LNEX BVM02 on Gen5W.
@@ -274,6 +278,11 @@ public final class Bvm02SyncService extends Service {
         }
     }
 
+    private static String fmtTs(long wallMs) {
+        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US);
+        return sdf.format(new Date(wallMs));
+    }
+
     /**
      * Executes a single bounded BLE sync burst against {@code sensor} and guarantees clean
      * disconnect + session teardown on exit.
@@ -283,6 +292,13 @@ public final class Bvm02SyncService extends Service {
         final String targetMac = sensor.mac.toUpperCase(Locale.US);
         final Bvm02HandoffStore handoff = new Bvm02HandoffStore();
         final Bvm02Protocol.FrameAssembler assembler = new Bvm02Protocol.FrameAssembler();
+        final StringBuilder slog = new StringBuilder(2048);
+        final AtomicInteger rawChunkLogCount = new AtomicInteger(0);
+        final long startWallMs = System.currentTimeMillis();
+        slog.append("=== BVM02Sync v").append(Bvm02Protocol.APP_VERSION)
+                .append(" @ ").append(fmtTs(startWallMs))
+                .append(" mac=").append(targetMac)
+                .append(" name=").append(sensor.getDisplayName()).append(" ===\n");
 
         final CountDownLatch gattReadyLatch = new CountDownLatch(1);
         final CountDownLatch[] readLatch = new CountDownLatch[1];
@@ -293,6 +309,7 @@ public final class Bvm02SyncService extends Service {
         final List<Bvm02Protocol.DecodedFrame> rxFrames = new ArrayList<Bvm02Protocol.DecodedFrame>();
         final AtomicBoolean linkClosed = new AtomicBoolean(false);
         final boolean[] hasChars = new boolean[4]; // 0=fff1, 1=fff2, 2=fff3, 3=fff4
+        final int[] fff3Props = new int[] { 0x08 };
 
         Ble ble = null;
         try {
@@ -303,15 +320,25 @@ public final class Bvm02SyncService extends Service {
                                                        int valueHandle, int props, int cccdHandle) {
                     if (mac == null || !mac.equalsIgnoreCase(targetMac) || charUuid == null) return;
                     String u = charUuid.toLowerCase(Locale.US);
+                    synchronized (slog) {
+                        slog.append(String.format(Locale.US,
+                                "CHAR %s h=0x%04x props=0x%02x cccd=0x%04x\n",
+                                u, valueHandle, props, cccdHandle));
+                    }
                     if (u.contains("fff1")) hasChars[0] = true;
                     else if (u.contains("fff2")) hasChars[1] = true;
-                    else if (u.contains("fff3")) hasChars[2] = true;
-                    else if (u.contains("fff4")) hasChars[3] = true;
+                    else if (u.contains("fff3")) {
+                        hasChars[2] = true;
+                        fff3Props[0] = props;
+                    } else if (u.contains("fff4")) hasChars[3] = true;
                 }
 
                 @Override
                 public void onGattReady(String mac, int mtu) {
                     if (mac != null && mac.equalsIgnoreCase(targetMac)) {
+                        synchronized (slog) {
+                            slog.append("GATT_READY mtu=").append(mtu).append('\n');
+                        }
                         gattReadyLatch.countDown();
                     }
                 }
@@ -319,6 +346,9 @@ public final class Bvm02SyncService extends Service {
                 @Override
                 public void onConnectionStateChanged(String mac, boolean connected, int handleOrReason) {
                     if (!connected && mac != null && mac.equalsIgnoreCase(targetMac)) {
+                        synchronized (slog) {
+                            slog.append(String.format(Locale.US, "DISCONNECTED reason=0x%02x\n", handleOrReason));
+                        }
                         linkClosed.set(true);
                         gattReadyLatch.countDown();
                         synchronized (frameWaitLock) { frameWaitLock.notifyAll(); }
@@ -337,6 +367,9 @@ public final class Bvm02SyncService extends Service {
                 @Override
                 public void onNotifyStateChanged(String mac, String charUuid, boolean enabled) {
                     if (mac != null && mac.equalsIgnoreCase(targetMac)) {
+                        synchronized (slog) {
+                            slog.append("NOTIFY ").append(charUuid).append(" -> ").append(enabled).append('\n');
+                        }
                         CountDownLatch l = notifyEnableLatch[0];
                         if (l != null) l.countDown();
                     }
@@ -356,8 +389,26 @@ public final class Bvm02SyncService extends Service {
                     if (!Bvm02Protocol.UUID_CMD_NOTIFY.equals(BleClient.expandShortUuid(charUuid))) {
                         return;
                     }
+                    int idx = rawChunkLogCount.incrementAndGet();
+                    if (idx <= 60) {
+                        synchronized (slog) {
+                            slog.append("RX_RAW #").append(idx).append(" (")
+                                    .append(value != null ? value.length : 0).append("B): ")
+                                    .append(Bvm02Protocol.bytesToHex(value)).append('\n');
+                        }
+                    }
                     List<Bvm02Protocol.DecodedFrame> decoded = assembler.feed(value);
                     if (!decoded.isEmpty()) {
+                        for (int i = 0; i < decoded.size(); i++) {
+                            Bvm02Protocol.DecodedFrame f = decoded.get(i);
+                            if (idx <= 60) {
+                                synchronized (slog) {
+                                    slog.append(String.format(Locale.US,
+                                            "RX_FRAME cmd=0x%02X len=%d crc=%s\n",
+                                            f.cmd, f.payload.length, f.checksumValid));
+                                }
+                            }
+                        }
                         synchronized (frameWaitLock) {
                             rxFrames.addAll(decoded);
                             frameWaitLock.notifyAll();
@@ -368,6 +419,9 @@ public final class Bvm02SyncService extends Service {
                 @Override
                 public void onError(String mac, String error) {
                     Log.w(TAG, "[bvm02-gen5w] BLE sync error: " + error);
+                    synchronized (slog) {
+                        slog.append("BLE_ERR: ").append(error).append('\n');
+                    }
                     CountDownLatch rl = readLatch[0];
                     if (rl != null) rl.countDown();
                     CountDownLatch nl = notifyEnableLatch[0];
@@ -378,6 +432,9 @@ public final class Bvm02SyncService extends Service {
 
                 @Override
                 public void onSessionClosed(String reason) {
+                    synchronized (slog) {
+                        slog.append("SESSION_CLOSED: ").append(reason).append('\n');
+                    }
                     linkClosed.set(true);
                     gattReadyLatch.countDown();
                     synchronized (frameWaitLock) { frameWaitLock.notifyAll(); }
@@ -386,14 +443,18 @@ public final class Bvm02SyncService extends Service {
             activeBleSession = ble;
 
             if (!ble.connectDevice(targetMac, -1, "fff0")) {
+                slog.append("CONNECT_DEVICE returned false\n");
                 return false;
             }
             if (!gattReadyLatch.await(14, TimeUnit.SECONDS) || linkClosed.get() || uiForeground) {
                 Log.i(TAG, "[bvm02-gen5w] sync aborted/timed out awaiting GATT ready");
+                slog.append("ABORT awaiting GATT ready (linkClosed=").append(linkClosed.get())
+                        .append(" uiFg=").append(uiForeground).append(")\n");
                 return false;
             }
             if (!hasChars[1] && !hasChars[2]) {
                 Log.w(TAG, "[bvm02-gen5w] peripheral missing BVM02 0xFFF0 characteristics");
+                slog.append("MISSING 0xFFF2/0xFFF3 characteristics\n");
                 return false;
             }
 
@@ -412,6 +473,7 @@ public final class Bvm02SyncService extends Service {
             int hwVer = 0;
             if (hasChars[0]) {
                 byte[] vRaw = readSync(ble, targetMac, "fff1", readLatch, readResult);
+                slog.append("READ fff1: ").append(Bvm02Protocol.bytesToHex(vRaw)).append('\n');
                 Bvm02Protocol.VersionInfo vi = Bvm02Protocol.parseVersionInfo(vRaw);
                 if (vi != null) {
                     fwVer = vi.firmwareVersion;
@@ -423,54 +485,147 @@ public final class Bvm02SyncService extends Service {
             Bvm02Protocol.RealtimeReading live = null;
             if (hasChars[1]) {
                 byte[] liveRaw = readSync(ble, targetMac, "fff2", readLatch, readResult);
+                slog.append("READ fff2: ").append(Bvm02Protocol.bytesToHex(liveRaw)).append('\n');
                 live = Bvm02Protocol.parseRealtimeVoltage(liveRaw);
+                if (live != null) {
+                    slog.append(String.format(Locale.US,
+                            "LIVE parsed: %.2fV hasTemp=%s tempC=%d hw24V=%s\n",
+                            live.volts, live.hasTemp, live.tempCelsius, live.hardwareIs24V));
+                }
             }
             boolean is24V = sensor.resolveIs24V(live != null && live.hardwareIs24V);
+            boolean fff3WithRsp = (fff3Props[0] & 0x08) != 0 || (fff3Props[0] & 0x04) == 0;
 
             // 4. Sync clock (0x01) + Verify PIN (0x36)
             long nowMs = System.currentTimeMillis();
-            if (hasChars[2]) {
-                writeFrameSync(ble, targetMac, Bvm02Protocol.buildSyncTimeCmd(nowMs, false), writeLatch);
-                waitForFrame(frameWaitLock, rxFrames, Bvm02Protocol.CMD_SYNC_TIME, 1200L);
-                if (Bvm02Protocol.isValidPin(sensor.pin)) {
-                    writeFrameSync(ble, targetMac, Bvm02Protocol.buildVerifyPasswordCmd(sensor.pin), writeLatch);
-                    waitForFrame(frameWaitLock, rxFrames, Bvm02Protocol.CMD_VERIFY_PASSWORD, 1200L);
+            if (hasChars[2] && !linkClosed.get() && !uiForeground) {
+                Bvm02Protocol.DecodedFrame ack1 = sendCommandAndWait(
+                        ble, targetMac, fff3WithRsp, writeLatch, assembler, frameWaitLock, rxFrames,
+                        Bvm02Protocol.buildSyncTimeCmd(nowMs, false), Bvm02Protocol.CMD_SYNC_TIME, 1200L, slog, "0x01_SyncTime");
+                slog.append("CMD 0x01 result: ").append(ack1 != null ? ("ACK crc=" + ack1.checksumValid) : "TIMEOUT").append('\n');
+
+                if (Bvm02Protocol.isValidPin(sensor.pin) && !linkClosed.get() && !uiForeground) {
+                    Bvm02Protocol.DecodedFrame ackPin = sendCommandAndWait(
+                            ble, targetMac, fff3WithRsp, writeLatch, assembler, frameWaitLock, rxFrames,
+                            Bvm02Protocol.buildVerifyPasswordCmd(sensor.pin), Bvm02Protocol.CMD_VERIFY_PASSWORD, 1200L, slog, "0x36_VerifyPIN");
+                    slog.append("CMD 0x36 result: ").append(ackPin != null
+                            ? ("ACK byte=" + (ackPin.payload.length > 0 ? (ackPin.payload[0] & 0xFF) : -1) + " crc=" + ackPin.checksumValid)
+                            : "TIMEOUT").append('\n');
                 }
             }
 
-            // 5. Incremental flash history pull (Cmd 0x02 for FW < 2.0, Cmd 0x30 for FW >= 2.0)
-            List<Bvm02Protocol.HistorySample> fetched = new ArrayList<Bvm02Protocol.HistorySample>();
+            // 5. Incremental flash history pull (strictly using lastHistorySyncEpochMs so live reads
+            //    can never suppress 7-day historical backfill).
+            Bvm02HandoffStore.LatestSnapshot prevSnap = handoff.readLatest();
+            long prevHistorySyncMs = prevSnap != null ? prevSnap.lastHistorySyncEpochMs : 0L;
+            List<Bvm02Protocol.HistorySample> flashSamples = new ArrayList<Bvm02Protocol.HistorySample>();
             if (hasChars[2] && hasChars[3] && !linkClosed.get() && !uiForeground) {
-                long watermarkMs = handoff.getLastHistoryEpochMs();
+                slog.append("HIST watermark last_history_sync_ms=").append(prevHistorySyncMs)
+                        .append(" fw=").append(String.format(Locale.US, "%.2f", fwVer)).append('\n');
                 int rawLogged = 0;
                 if (fwVer < 2.0f) {
-                    List<Bvm02Protocol.HistoryV1Slot> plan = Bvm02Protocol.planHistoryV1Pages(
-                            watermarkMs, nowMs, TimeZone.getDefault(), MAX_PAGES_PER_BURST, MAX_DAYS_BACK);
-                    for (int i = 0; i < plan.size() && !linkClosed.get() && !uiForeground; i++) {
-                        Bvm02Protocol.HistoryV1Slot slot = plan.get(i);
-                        synchronized (frameWaitLock) { rxFrames.clear(); }
-                        writeFrameSync(ble, targetMac,
-                                Bvm02Protocol.buildGetHistoryV1Cmd(slot.daysAgo, slot.hour), writeLatch);
-                        Bvm02Protocol.DecodedFrame resp = waitForFrame(
-                                frameWaitLock, rxFrames, Bvm02Protocol.CMD_GET_HISTORY_V1, 2200L);
-                        if (resp != null) {
-                            if (rawLogged < 2) {
-                                rawLogged++;
-                                Log.i(TAG, String.format(Locale.US,
-                                        "[bvm02-gen5w] hist v1 d=%d h=%d len=%d crc=%s raw=%s",
-                                        slot.daysAgo, slot.hour, resp.payload.length, resp.checksumValid, resp.rawHex));
+                    TimeZone tz = TimeZone.getDefault();
+                    Calendar nowCal = Calendar.getInstance(tz);
+                    nowCal.setTimeInMillis(nowMs);
+                    int curHour = nowCal.get(Calendar.HOUR_OF_DAY);
+
+                    // Probe current hour first with 3-byte Cmd 0x02; if FW v1.14 doesn't answer,
+                    // auto-probe strictly read-only alternatives (2-byte 0x02, 0x30 idx 0, 0x03 crank).
+                    int activeHistoryMode = 0; // 1=0x02(3B), 2=0x02(2B), 3=0x30(v2)
+                    Bvm02Protocol.DecodedFrame probe3 = sendCommandAndWait(
+                            ble, targetMac, fff3WithRsp, writeLatch, assembler, frameWaitLock, rxFrames,
+                            Bvm02Protocol.buildGetHistoryV1Cmd(0, curHour),
+                            Bvm02Protocol.CMD_GET_HISTORY_V1, 2200L, slog, "0x02_3B_probe(0," + curHour + ")");
+                    if (probe3 != null) {
+                        activeHistoryMode = 1;
+                        Bvm02Protocol.HistoryPage p0 = Bvm02Protocol.parseHistoryV1Response(
+                                probe3, 0, curHour, nowMs, tz, is24V);
+                        slog.append("PROBE 0x02(3B) HIT: len=").append(probe3.payload.length)
+                                .append(" samples=").append(p0.samples.size()).append('\n');
+                        flashSamples.addAll(p0.samples);
+                    } else if (!linkClosed.get() && !uiForeground) {
+                        Bvm02Protocol.DecodedFrame probe2 = sendCommandAndWait(
+                                ble, targetMac, fff3WithRsp, writeLatch, assembler, frameWaitLock, rxFrames,
+                                Bvm02Protocol.buildGetHistoryV1Cmd2(0, curHour),
+                                Bvm02Protocol.CMD_GET_HISTORY_V1, 2000L, slog, "0x02_2B_probe(0," + curHour + ")");
+                        if (probe2 != null) {
+                            activeHistoryMode = 2;
+                            Bvm02Protocol.HistoryPage p0 = Bvm02Protocol.parseHistoryV1Response(
+                                    probe2, 0, curHour, nowMs, tz, is24V);
+                            slog.append("PROBE 0x02(2B) HIT: len=").append(probe2.payload.length)
+                                    .append(" samples=").append(p0.samples.size()).append('\n');
+                            flashSamples.addAll(p0.samples);
+                        } else if (!linkClosed.get() && !uiForeground) {
+                            Bvm02Protocol.DecodedFrame probeV2 = sendCommandAndWait(
+                                    ble, targetMac, fff3WithRsp, writeLatch, assembler, frameWaitLock, rxFrames,
+                                    Bvm02Protocol.buildGetHistoryV2Cmd(0),
+                                    Bvm02Protocol.CMD_GET_HISTORY_V2, 2200L, slog, "0x30_v2_probe(0)");
+                            if (probeV2 != null) {
+                                activeHistoryMode = 3;
+                                Bvm02Protocol.HistoryPage p0 = Bvm02Protocol.parseHistoryV2Response(
+                                        probeV2, 0, nowMs, is24V);
+                                slog.append("PROBE 0x30 HIT: len=").append(probeV2.payload.length)
+                                        .append(" samples=").append(p0.samples.size())
+                                        .append(" end=").append(p0.endOfHistory).append('\n');
+                                flashSamples.addAll(p0.samples);
+                                if (!p0.endOfHistory) {
+                                    for (int idx = 1; idx < MAX_PAGES_PER_BURST && !linkClosed.get() && !uiForeground; idx++) {
+                                        Bvm02Protocol.DecodedFrame resp = sendCommandAndWait(
+                                                ble, targetMac, fff3WithRsp, writeLatch, assembler, frameWaitLock, rxFrames,
+                                                Bvm02Protocol.buildGetHistoryV2Cmd(idx),
+                                                Bvm02Protocol.CMD_GET_HISTORY_V2, 2200L, null, null);
+                                        if (resp == null) break;
+                                        Bvm02Protocol.HistoryPage pg = Bvm02Protocol.parseHistoryV2Response(resp, idx, nowMs, is24V);
+                                        flashSamples.addAll(pg.samples);
+                                        if (pg.endOfHistory) break;
+                                    }
+                                }
+                            } else if (!linkClosed.get() && !uiForeground) {
+                                // Strictly read-only Cmd 0x03 cranking probe to verify multi-chunk 0xFFF4 framing
+                                Bvm02Protocol.DecodedFrame probeCrank = sendCommandAndWait(
+                                        ble, targetMac, fff3WithRsp, writeLatch, assembler, frameWaitLock, rxFrames,
+                                        Bvm02Protocol.buildGetCrankingCmd(),
+                                        Bvm02Protocol.CMD_GET_CRANKING, 2000L, slog, "0x03_crank_probe");
+                                slog.append("PROBE 0x03 result: ")
+                                        .append(probeCrank != null ? ("HIT len=" + probeCrank.payload.length) : "TIMEOUT")
+                                        .append('\n');
                             }
-                            Bvm02Protocol.HistoryPage page = Bvm02Protocol.parseHistoryV1Response(
-                                    resp, slot.daysAgo, slot.hour, nowMs, TimeZone.getDefault(), is24V);
-                            fetched.addAll(page.samples);
+                        }
+                    }
+
+                    if ((activeHistoryMode == 1 || activeHistoryMode == 2) && !linkClosed.get() && !uiForeground) {
+                        List<Bvm02Protocol.HistoryV1Slot> plan = Bvm02Protocol.planHistoryV1Pages(
+                                prevHistorySyncMs, nowMs, tz, MAX_PAGES_PER_BURST, MAX_DAYS_BACK);
+                        slog.append("HIST v1 mode=").append(activeHistoryMode)
+                                .append(" planned=").append(plan.size()).append('\n');
+                        for (int i = 0; i < plan.size() && !linkClosed.get() && !uiForeground; i++) {
+                            Bvm02Protocol.HistoryV1Slot slot = plan.get(i);
+                            if (slot.daysAgo == 0 && slot.hour == curHour) continue; // already pulled in probe
+                            byte[] cmd = (activeHistoryMode == 2)
+                                    ? Bvm02Protocol.buildGetHistoryV1Cmd2(slot.daysAgo, slot.hour)
+                                    : Bvm02Protocol.buildGetHistoryV1Cmd(slot.daysAgo, slot.hour);
+                            Bvm02Protocol.DecodedFrame resp = sendCommandAndWait(
+                                    ble, targetMac, fff3WithRsp, writeLatch, assembler, frameWaitLock, rxFrames,
+                                    cmd, Bvm02Protocol.CMD_GET_HISTORY_V1, 2200L, null, null);
+                            if (resp != null) {
+                                if (rawLogged < 2) {
+                                    rawLogged++;
+                                    Log.i(TAG, String.format(Locale.US,
+                                            "[bvm02-gen5w] hist v1 d=%d h=%d len=%d crc=%s raw=%s",
+                                            slot.daysAgo, slot.hour, resp.payload.length, resp.checksumValid, resp.rawHex));
+                                }
+                                Bvm02Protocol.HistoryPage page = Bvm02Protocol.parseHistoryV1Response(
+                                        resp, slot.daysAgo, slot.hour, nowMs, tz, is24V);
+                                flashSamples.addAll(page.samples);
+                            }
                         }
                     }
                 } else {
                     for (int idx = 0; idx < MAX_PAGES_PER_BURST && !linkClosed.get() && !uiForeground; idx++) {
-                        synchronized (frameWaitLock) { rxFrames.clear(); }
-                        writeFrameSync(ble, targetMac, Bvm02Protocol.buildGetHistoryV2Cmd(idx), writeLatch);
-                        Bvm02Protocol.DecodedFrame resp = waitForFrame(
-                                frameWaitLock, rxFrames, Bvm02Protocol.CMD_GET_HISTORY_V2, 2200L);
+                        Bvm02Protocol.DecodedFrame resp = sendCommandAndWait(
+                                ble, targetMac, fff3WithRsp, writeLatch, assembler, frameWaitLock, rxFrames,
+                                Bvm02Protocol.buildGetHistoryV2Cmd(idx),
+                                Bvm02Protocol.CMD_GET_HISTORY_V2, 2200L, idx < 2 ? slog : null, "0x30_idx" + idx);
                         if (resp == null) break;
                         if (rawLogged < 2) {
                             rawLogged++;
@@ -479,15 +634,26 @@ public final class Bvm02SyncService extends Service {
                                     idx, resp.payload.length, resp.checksumValid, resp.rawHex));
                         }
                         Bvm02Protocol.HistoryPage page = Bvm02Protocol.parseHistoryV2Response(resp, idx, nowMs, is24V);
-                        fetched.addAll(page.samples);
+                        flashSamples.addAll(page.samples);
                         if (page.endOfHistory) break;
                     }
                 }
             }
 
-            if (live != null) {
+            boolean aborted = uiForeground || linkClosed.get();
+            if (aborted) {
+                slog.append("SYNC ABORTED (uiFg=").append(uiForeground)
+                        .append(" linkClosed=").append(linkClosed.get())
+                        .append(" flashPts=").append(flashSamples.size()).append(")\n");
+                if (flashSamples.isEmpty()) {
+                    return false;
+                }
+            }
+
+            List<Bvm02Protocol.HistorySample> toMerge = new ArrayList<Bvm02Protocol.HistorySample>(flashSamples);
+            if (!aborted && live != null) {
                 int chgCv = is24V ? 2640 : 1320;
-                fetched.add(new Bvm02Protocol.HistorySample(
+                toMerge.add(new Bvm02Protocol.HistorySample(
                         System.currentTimeMillis(),
                         live.centivolts,
                         live.centivolts >= chgCv,
@@ -495,7 +661,15 @@ public final class Bvm02SyncService extends Service {
                         live.tempCelsius));
             }
 
-            Bvm02HandoffStore.MergeResult merged = handoff.mergeHistorySamples(fetched);
+            long maxFlashEpochMs = prevHistorySyncMs;
+            if (!aborted && !flashSamples.isEmpty()) {
+                for (int i = 0; i < flashSamples.size(); i++) {
+                    long t = flashSamples.get(i).epochMs;
+                    if (t > maxFlashEpochMs) maxFlashEpochMs = t;
+                }
+            }
+
+            Bvm02HandoffStore.MergeResult merged = handoff.mergeHistorySamples(toMerge);
             int cv = live != null ? live.centivolts : 0;
             int soc = cv > 0 ? Bvm02Protocol.computeStateOfChargePercent(cv, is24V) : 0;
             String st = cv > 0 ? Bvm02Protocol.classifyVoltageStatus(cv, is24V).label : "";
@@ -514,20 +688,29 @@ public final class Bvm02SyncService extends Service {
                     doneWallMs,
                     doneWallMs,
                     merged.newestEpochMs,
+                    maxFlashEpochMs,
                     merged.totalCount,
                     merged.addedCount,
-                    "bg_drive_sync"
+                    aborted ? "bg_drive_sync_partial" : "bg_drive_sync"
             ));
-            Log.i(TAG, String.format(Locale.US,
-                    "[bvm02-gen5w] sync OK: %.2fV (temp=%s) +%d new pts (%d stored, FW v%.2f)",
+            String summaryLine = String.format(Locale.US,
+                    "DONE %.2fV (temp=%s) flashPts=%d +%d new (%d stored) histSyncMs=%d elapsed=%dms",
                     cv / 100.0f,
                     (live != null && live.hasTemp) ? (live.tempCelsius + "C") : "N/A",
+                    flashSamples.size(),
                     merged.addedCount,
                     merged.totalCount,
-                    fwVer));
-            return live != null || merged.addedCount > 0;
+                    maxFlashEpochMs,
+                    doneWallMs - startWallMs);
+            slog.append(summaryLine).append('\n');
+            Log.i(TAG, "[bvm02-gen5w] sync OK: " + summaryLine);
+            return !aborted && (live != null || merged.addedCount > 0);
         } catch (Throwable t) {
             Log.w(TAG, "[bvm02-gen5w] sync failed: " + t.getMessage());
+            synchronized (slog) {
+                slog.append("EXCEPTION: ").append(t.getClass().getSimpleName())
+                        .append(": ").append(t.getMessage()).append('\n');
+            }
             return false;
         } finally {
             activeBleSession = null;
@@ -535,7 +718,37 @@ public final class Bvm02SyncService extends Service {
                 try { ble.disconnectDevice(targetMac); } catch (Throwable ignored) {}
                 try { ble.close(); } catch (Throwable ignored) {}
             }
+            synchronized (slog) {
+                handoff.appendSyncLog(slog.toString());
+            }
         }
+    }
+
+    private static Bvm02Protocol.DecodedFrame sendCommandAndWait(
+            Ble ble,
+            String mac,
+            boolean withRsp,
+            CountDownLatch[] writeLatch,
+            Bvm02Protocol.FrameAssembler assembler,
+            Object frameWaitLock,
+            List<Bvm02Protocol.DecodedFrame> rxFrames,
+            byte[] frame,
+            int expectedCmd,
+            long timeoutMs,
+            StringBuilder slog,
+            String label) throws InterruptedException {
+        assembler.reset();
+        synchronized (frameWaitLock) {
+            rxFrames.clear();
+        }
+        if (slog != null && label != null) {
+            synchronized (slog) {
+                slog.append("TX ").append(label).append(" (withRsp=").append(withRsp).append("): ")
+                        .append(Bvm02Protocol.bytesToHex(frame)).append('\n');
+            }
+        }
+        writeFrameSync(ble, mac, frame, withRsp, writeLatch);
+        return waitForFrame(frameWaitLock, rxFrames, expectedCmd, timeoutMs);
     }
 
     private static byte[] readSync(Ble ble, String mac, String uuid4,
@@ -547,12 +760,12 @@ public final class Bvm02SyncService extends Service {
         return resultHolder[0];
     }
 
-    private static void writeFrameSync(Ble ble, String mac, byte[] frame,
+    private static void writeFrameSync(Ble ble, String mac, byte[] frame, boolean withRsp,
                                        CountDownLatch[] latchHolder) throws InterruptedException {
         List<byte[]> chunks = Bvm02Protocol.splitIntoBleChunks(frame, Bvm02Protocol.BLE_ATT_DEFAULT_PAYLOAD);
         for (int i = 0; i < chunks.size(); i++) {
             latchHolder[0] = new CountDownLatch(1);
-            ble.writeCharacteristic(mac, "fff3", chunks.get(i), true);
+            ble.writeCharacteristic(mac, "fff3", chunks.get(i), withRsp);
             latchHolder[0].await(2500, TimeUnit.MILLISECONDS);
         }
     }

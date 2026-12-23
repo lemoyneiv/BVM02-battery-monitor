@@ -735,6 +735,28 @@ public final class Bvm02UnitTests {
         assertEquals("v2 sample0 cv", 1240, v2Page.samples.get(0).centivolts);
         assertEquals("v2 sample1 cv", 1435, v2Page.samples.get(1).centivolts);
         assertTrue("v2 sample1 eng", v2Page.samples.get(1).engineRunning);
+
+        // 6. 2-byte Cmd 0x02 variant, read-only Cmd 0x03 cranking builder, and 60-byte headerless v1 parser
+        byte[] reqV1Short = Bvm02Protocol.buildGetHistoryV1Cmd2(0, 20);
+        Bvm02Protocol.DecodedFrame reqV1ShortDec = Bvm02Protocol.decodeCompleteFrame(reqV1Short);
+        assertTrue("v1 2-byte request CRC ok", reqV1ShortDec != null && reqV1ShortDec.checksumValid);
+        assertEquals("v1 2-byte payload len", 2, reqV1ShortDec.payload.length);
+        assertEquals("v1 2-byte hour", 20, reqV1ShortDec.payload[1] & 0xFF);
+
+        byte[] reqCrank = Bvm02Protocol.buildGetCrankingCmd();
+        Bvm02Protocol.DecodedFrame reqCrankDec = Bvm02Protocol.decodeCompleteFrame(reqCrank);
+        assertTrue("cranking request CRC ok", reqCrankDec != null && reqCrankDec.checksumValid);
+        assertEquals("cranking cmd", Bvm02Protocol.CMD_GET_CRANKING, reqCrankDec.cmd);
+
+        byte[] headerless60 = new byte[60];
+        headerless60[0] = 0x04; headerless60[1] = (byte) 0xE2; // 12.50V
+        headerless60[2] = 0x05; headerless60[3] = (byte) 0xA0; // 14.40V
+        Bvm02Protocol.DecodedFrame hlFrame = Bvm02Protocol.decodeCompleteFrame(
+                Bvm02Protocol.buildFrame(Bvm02Protocol.CMD_GET_HISTORY_V1, headerless60));
+        Bvm02Protocol.HistoryPage hlPage = Bvm02Protocol.parseHistoryV1Response(hlFrame, 1, 9, nowMs, utc, false);
+        assertEquals("headerless 60B sample count", 2, hlPage.samples.size());
+        assertEquals("headerless sample0 cv", 1250, hlPage.samples.get(0).centivolts);
+        assertEquals("headerless sample1 cv", 1440, hlPage.samples.get(1).centivolts);
     }
 
     private static void testBvm02HandoffStore() throws Exception {
@@ -746,7 +768,7 @@ public final class Bvm02UnitTests {
             Bvm02HandoffStore.LatestSnapshot snap = new Bvm02HandoffStore.LatestSnapshot(
                     "AA:BB:CC:DD:EE:FF", "BVM02-BA71", 1.14f, 2,
                     1268, 99, "HEALTHY", true, 19, false,
-                    baseMs, baseMs + 5000L, baseMs, 3, 3, "bg-sync");
+                    baseMs, baseMs + 5000L, baseMs, 0L, 3, 3, "bg-sync");
             assertTrue("writeLatest ok", store.writeLatest(snap));
             Bvm02HandoffStore.LatestSnapshot readBack = store.readLatest();
             assertTrue("readLatest non-null", readBack != null);
@@ -757,6 +779,19 @@ public final class Bvm02UnitTests {
             assertEquals("latest tempC", 19, readBack.tempCelsius);
             assertEquals("latest history total", 3, readBack.historySamplesTotal);
             assertEqualsLong("latest lastHistoryEpochMs", baseMs, store.getLastHistoryEpochMs());
+            assertEqualsLong("live sample does not advance lastHistorySyncEpochMs", 0L, store.getLastHistorySyncEpochMs());
+
+            Bvm02HandoffStore.LatestSnapshot syncedSnap = new Bvm02HandoffStore.LatestSnapshot(
+                    "AA:BB:CC:DD:EE:FF", "BVM02-BA71", 1.14f, 2,
+                    1268, 99, "HEALTHY", true, 19, false,
+                    baseMs, baseMs + 5000L, baseMs + 120_000L, baseMs + 60_000L, 4, 1, "bg_drive_sync");
+            assertTrue("writeLatest synced ok", store.writeLatest(syncedSnap));
+            assertEqualsLong("lastHistorySyncEpochMs persisted separately",
+                    baseMs + 60_000L, store.getLastHistorySyncEpochMs());
+
+            assertTrue("appendSyncLog ok", store.appendSyncLog("=== SYNC 1 ===\nREAD fff2: 05 0F 00 00"));
+            assertTrue("appendSyncLog 2 ok", store.appendSyncLog("=== SYNC 2 ===\nRX_RAW #1: 0F 04 01 01 00 02 FF FF"));
+            assertTrue("sync.log exists and readable", store.getSyncLogFile().isFile() && store.getSyncLogFile().length() > 20);
 
             List<Bvm02Protocol.HistorySample> batch1 = new ArrayList<Bvm02Protocol.HistorySample>();
             batch1.add(new Bvm02Protocol.HistorySample(baseMs, 1255, false));

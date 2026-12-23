@@ -18,7 +18,7 @@ import java.util.UUID;
  */
 public final class Bvm02Protocol {
 
-    public static final String APP_VERSION = "0.4.0";
+    public static final String APP_VERSION = "0.4.1";
 
     private static final Charset UTF8 = Charset.forName("UTF-8");
 
@@ -419,6 +419,26 @@ public final class Bvm02Protocol {
     }
 
     /**
+     * Command 0x02 compact 2-byte variant: [daysAgo (0=today..30), hourIndex (0..23)].
+     */
+    public static byte[] buildGetHistoryV1Cmd2(int daysAgo, int hourIndex) {
+        int clampedDays = Math.max(0, Math.min(31, daysAgo));
+        int clampedHour = Math.max(0, Math.min(23, hourIndex));
+        byte[] payload = new byte[] {
+            (byte) (clampedDays & 0xFF),
+            (byte) (clampedHour & 0xFF)
+        };
+        return buildFrame(CMD_GET_HISTORY_V1, payload);
+    }
+
+    /**
+     * Command 0x03: Read-only query for the most recent cranking waveform (TX payload [0x00, 0x00]).
+     */
+    public static byte[] buildGetCrankingCmd() {
+        return buildFrame(CMD_GET_CRANKING, new byte[] { 0x00, 0x00 });
+    }
+
+    /**
      * Command 0x30: Request stored history / trip log page by sequential index (FW >= 2.0).
      * TX payload: [recordIndex / 256, recordIndex % 256, 0x00].
      */
@@ -488,7 +508,8 @@ public final class Bvm02Protocol {
      * Parses a Command 0x02 (History v1, FW < 2.0) response frame.
      *
      * <p>RX payload begins with a 2-byte header ({@code [daysAgo, hour]}) followed by 30
-     * 2-minute voltage samples starting at payload offset 2. Supports both standard 16-bit
+     * 2-minute voltage samples starting at payload offset 2 (or 60 bytes headerless starting at
+     * offset 0 on variants that omit the echoed slot header). Supports both standard 16-bit
      * big-endian centivolt samples (60 bytes; bit 15 optionally indicating charging/engine)
      * and compact 8-bit decivolt fallback (30 bytes). Empty/unwritten flash slots
      * ({@code 0x0000} / {@code 0xFFFF}) and future timestamps are skipped cleanly.</p>
@@ -511,9 +532,10 @@ public final class Bvm02Protocol {
 
         int daysAgo = requestedDaysAgo;
         int hour = requestedHour;
+        boolean hasTwoByteHeader = (p.length >= 62 || (p.length >= 32 && p.length < 60));
         int hdrDays = p[0] & 0xFF;
         int hdrHour = p[1] & 0xFF;
-        if (hdrDays <= 31 && hdrHour <= 23) {
+        if (hasTwoByteHeader && hdrDays <= 31 && hdrHour <= 23) {
             daysAgo = hdrDays;
             hour = hdrHour;
         }
@@ -530,11 +552,12 @@ public final class Bvm02Protocol {
         long futureLimitMs = nowEpochMs + 10L * 60L * 1000L;
         int chargeThresholdCv = is24V ? 2640 : 1320;
 
-        int dataLen = p.length - 2;
+        int dataOff = hasTwoByteHeader ? 2 : 0;
+        int dataLen = p.length - dataOff;
         if (dataLen >= 60) {
             int count = Math.min(30, dataLen / 2);
             for (int i = 0; i < count; i++) {
-                int off = 2 + (i * 2);
+                int off = dataOff + (i * 2);
                 int raw = ((p[off] & 0xFF) << 8) | (p[off + 1] & 0xFF);
                 if (raw == 0x0000 || raw == 0xFFFF) continue;
                 boolean engFlag = (raw & 0x8000) != 0;
@@ -547,7 +570,7 @@ public final class Bvm02Protocol {
         } else if (dataLen >= 30) {
             // Compact 1-byte per sample fallback (0.1V units, e.g. 126 -> 1260 cV)
             for (int i = 0; i < 30; i++) {
-                int raw = p[2 + i] & 0xFF;
+                int raw = p[dataOff + i] & 0xFF;
                 if (raw == 0x00 || raw == 0xFF) continue;
                 int cv = raw * 10;
                 if (cv < MIN_PLAUSIBLE_CENTIVOLTS || cv > MAX_PLAUSIBLE_CENTIVOLTS) continue;

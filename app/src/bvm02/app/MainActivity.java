@@ -129,6 +129,8 @@ public class MainActivity extends Activity implements BleClient.Listener, DiagLo
     private boolean logRefreshScheduled = false;
     private boolean usbExportInProgress = false;
     private boolean btReceiverRegistered = false;
+    private boolean activityForeground = false;
+    private boolean userDisconnectedManually = false;
 
     private final BroadcastReceiver btStateReceiver = new BroadcastReceiver() {
         @Override
@@ -141,7 +143,7 @@ public class MainActivity extends Activity implements BleClient.Listener, DiagLo
                 if (currentTab == TAB_DIAG) {
                     refreshDiagnosticsPanel();
                 }
-                if (state == BluetoothAdapter.STATE_ON) {
+                if (state == BluetoothAdapter.STATE_ON && activityForeground && !userDisconnectedManually) {
                     SensorConfig active = sensorStore.getSlot(sensorStore.getActiveSlot());
                     if (active.isConfigured() && bleClient.getConnectionState() == BleClient.ConnState.DISCONNECTED) {
                         bleClient.connect(active);
@@ -191,17 +193,15 @@ public class MainActivity extends Activity implements BleClient.Listener, DiagLo
         refreshDiagnosticsPanel();
         switchTab(TAB_MONITOR);
 
-        // Passive stack probe runs only when explicitly triggered via "Probe BT Stack" on BT Diagnostics tab
-        // Auto-connect to active saved sensor slot on launch if configured
+        // Passive stack probe runs only when explicitly triggered via "Probe BT Stack" on BT Diagnostics tab.
+        // Auto-connect happens in onStart() so foreground/background transitions release the BLE link cleanly.
         SensorConfig initialSensor = sensorStore.getSlot(sensorStore.getActiveSlot());
         if (initialSensor.isConfigured()) {
-            if (bleClient.isAdapterAvailable() && bleClient.isAdapterEnabled()) {
-                bleClient.connect(initialSensor);
-            } else if (bleClient.isAdapterAvailable()) {
+            if (bleClient.isAdapterAvailable() && !bleClient.isAdapterEnabled()) {
                 tvBleStatus.setText("BLE: Bluetooth is OFF");
                 tvBleStatus.setTextColor(colorRes(R.color.accent_red));
                 promptEnableBluetooth(initialSensor);
-            } else {
+            } else if (!bleClient.isAdapterAvailable()) {
                 tvBleStatus.setText("BLE: No Adapter");
                 tvBleStatus.setTextColor(colorRes(R.color.accent_red));
             }
@@ -235,26 +235,50 @@ public class MainActivity extends Activity implements BleClient.Listener, DiagLo
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        activityForeground = true;
+        Bvm02SyncService.setUiForeground(this, true);
+        if (!userDisconnectedManually) {
+            SensorConfig active = sensorStore.getSlot(sensorStore.getActiveSlot());
+            if (active.isConfigured()
+                    && bleClient.isAdapterAvailable()
+                    && bleClient.isAdapterEnabled()
+                    && bleClient.getConnectionState() == BleClient.ConnState.DISCONNECTED) {
+                bleClient.connect(active);
+            }
+        }
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
+        activityForeground = true;
         Bvm02SyncService.setUiForeground(this, true);
     }
 
     @Override
-    protected void onPause() {
+    protected void onStop() {
+        activityForeground = false;
+        // Release live UI BLE link before letting Bvm02SyncService resume so the two sessions never collide
+        // and zero background 0xFFF2 polling continues while the app is in the background.
+        if (bleClient != null) {
+            bleClient.shutdown();
+        }
         Bvm02SyncService.setUiForeground(this, false);
-        super.onPause();
+        super.onStop();
     }
 
     @Override
     protected void onDestroy() {
-        Bvm02SyncService.setUiForeground(this, false);
+        activityForeground = false;
         DiagLogger.setListener(null);
         unregisterBtStateReceiver();
         uiHandler.removeCallbacksAndMessages(null);
         if (bleClient != null) {
             bleClient.shutdown();
         }
+        Bvm02SyncService.setUiForeground(this, false);
         super.onDestroy();
     }
 
@@ -428,8 +452,10 @@ public class MainActivity extends Activity implements BleClient.Listener, DiagLo
             public void onClick(View v) {
                 BleClient.ConnState st = bleClient.getConnectionState();
                 if (st != BleClient.ConnState.DISCONNECTED) {
+                    userDisconnectedManually = true;
                     bleClient.disconnect();
                 } else {
+                    userDisconnectedManually = false;
                     SensorConfig active = sensorStore.getSlot(sensorStore.getActiveSlot());
                     if (active.isConfigured()) {
                         connectWithBtCheck(active);

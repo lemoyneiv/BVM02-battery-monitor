@@ -35,9 +35,12 @@ public final class Bvm02HandoffStore {
     private static final Charset UTF8 = Charset.forName("UTF-8");
     private static final Object IO_LOCK = new Object();
 
+    public static final int MAX_SYNC_LOG_BYTES = 24 * 1024;
+
     private final File handoffDir;
     private final File latestFile;
     private final File historyFile;
+    private final File syncLogFile;
 
     public static final class LatestSnapshot {
         public final String mac;
@@ -53,6 +56,7 @@ public final class Bvm02HandoffStore {
         public final long readingAtMs;
         public final long syncedAtMs;
         public final long lastHistoryEpochMs;
+        public final long lastHistorySyncEpochMs;
         public final int historySamplesTotal;
         public final int lastSyncAdded;
         public final String source;
@@ -74,6 +78,29 @@ public final class Bvm02HandoffStore {
                 int historySamplesTotal,
                 int lastSyncAdded,
                 String source) {
+            this(mac, name, fwVersion, hwVersion, centivolts, socPercent, status,
+                    hasTemp, tempCelsius, is24V, readingAtMs, syncedAtMs,
+                    lastHistoryEpochMs, 0L, historySamplesTotal, lastSyncAdded, source);
+        }
+
+        public LatestSnapshot(
+                String mac,
+                String name,
+                float fwVersion,
+                int hwVersion,
+                int centivolts,
+                int socPercent,
+                String status,
+                boolean hasTemp,
+                int tempCelsius,
+                boolean is24V,
+                long readingAtMs,
+                long syncedAtMs,
+                long lastHistoryEpochMs,
+                long lastHistorySyncEpochMs,
+                int historySamplesTotal,
+                int lastSyncAdded,
+                String source) {
             this.mac = mac != null ? mac : "";
             this.name = name != null ? name : "";
             this.fwVersion = fwVersion;
@@ -87,6 +114,7 @@ public final class Bvm02HandoffStore {
             this.readingAtMs = readingAtMs;
             this.syncedAtMs = syncedAtMs;
             this.lastHistoryEpochMs = lastHistoryEpochMs;
+            this.lastHistorySyncEpochMs = lastHistorySyncEpochMs;
             this.historySamplesTotal = historySamplesTotal;
             this.lastSyncAdded = lastSyncAdded;
             this.source = source != null ? source : "";
@@ -113,6 +141,7 @@ public final class Bvm02HandoffStore {
         this.handoffDir = dir;
         this.latestFile = new File(dir, "latest.json");
         this.historyFile = new File(dir, "history.ndjson");
+        this.syncLogFile = new File(dir, "sync.log");
     }
 
     public File getHandoffDir() {
@@ -125,6 +154,10 @@ public final class Bvm02HandoffStore {
 
     public File getHistoryFile() {
         return historyFile;
+    }
+
+    public File getSyncLogFile() {
+        return syncLogFile;
     }
 
     private void ensureDirWorldTraversable() {
@@ -163,6 +196,7 @@ public final class Bvm02HandoffStore {
                         optLong(m, "reading_at_ms", 0L),
                         optLong(m, "synced_at_ms", 0L),
                         optLong(m, "last_history_epoch_ms", 0L),
+                        optLong(m, "last_history_sync_ms", 0L),
                         optInt(m, "history_samples_total", 0),
                         optInt(m, "last_sync_added", 0),
                         optString(m, "source", "")
@@ -176,6 +210,16 @@ public final class Bvm02HandoffStore {
     public long getLastHistoryEpochMs() {
         LatestSnapshot snap = readLatest();
         return snap != null ? snap.lastHistoryEpochMs : 0L;
+    }
+
+    /**
+     * Returns the watermark of the last completed flash-history sync ({@code Cmd 0x02}/{@code 0x30}),
+     * strictly separate from live {@code 0xFFF2} reads so a live sample can never suppress 7-day
+     * historical backfill.
+     */
+    public long getLastHistorySyncEpochMs() {
+        LatestSnapshot snap = readLatest();
+        return snap != null ? snap.lastHistorySyncEpochMs : 0L;
     }
 
     /**
@@ -274,12 +318,50 @@ public final class Bvm02HandoffStore {
                 if (snap.lastHistoryEpochMs > 0L) {
                     appendJsonNum(sb, "last_history_epoch_ms", Long.toString(snap.lastHistoryEpochMs));
                 }
+                if (snap.lastHistorySyncEpochMs > 0L) {
+                    appendJsonNum(sb, "last_history_sync_ms", Long.toString(snap.lastHistorySyncEpochMs));
+                }
                 appendJsonNum(sb, "history_samples_total", Integer.toString(snap.historySamplesTotal));
                 appendJsonNum(sb, "last_sync_added", Integer.toString(snap.lastSyncAdded));
                 appendJsonStr(sb, "source", snap.source, false);
                 sb.append("}\n");
 
                 writeAtomicUtf8(latestFile, sb.toString());
+                return true;
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+    }
+
+    /**
+     * Appends a completed sync burst's diagnostic summary (including raw {@code 0xFFF2}/{@code 0xFFF4}
+     * hex frames) to {@code sync.log}, bounded to {@link #MAX_SYNC_LOG_BYTES} via atomic rewrite
+     * so companion diagnostic bundlers can inspect BLE wire behavior with at most one write per sync.
+     */
+    public boolean appendSyncLog(String block) {
+        if (block == null || block.isEmpty()) return false;
+        synchronized (IO_LOCK) {
+            try {
+                ensureDirWorldTraversable();
+                String prev = "";
+                if (syncLogFile.isFile()) {
+                    prev = readUtf8Bounded(syncLogFile, MAX_SYNC_LOG_BYTES * 2);
+                }
+                String combined = prev.isEmpty() ? block : (prev + "\n" + block);
+                if (!combined.endsWith("\n")) {
+                    combined = combined + "\n";
+                }
+                byte[] utf8 = combined.getBytes(UTF8);
+                if (utf8.length > MAX_SYNC_LOG_BYTES) {
+                    int cut = utf8.length - MAX_SYNC_LOG_BYTES;
+                    while (cut < utf8.length && utf8[cut] != '\n') {
+                        cut++;
+                    }
+                    if (cut < utf8.length) cut++;
+                    combined = new String(utf8, cut, utf8.length - cut, UTF8);
+                }
+                writeAtomicUtf8(syncLogFile, combined);
                 return true;
             } catch (Throwable ignored) {
                 return false;

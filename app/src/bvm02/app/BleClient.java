@@ -949,7 +949,7 @@ public final class BleClient {
         activeV1Slot = null;
         activeV2Index = 0;
 
-        long watermarkMs = handoffStore.getLastHistoryEpochMs();
+        long watermarkMs = handoffStore.getLastHistorySyncEpochMs();
         if (!historyUseV2) {
             pendingV1Slots.addAll(Bvm02Protocol.planHistoryV1Pages(
                     watermarkMs, historySyncNowMs, TimeZone.getDefault(),
@@ -959,7 +959,7 @@ public final class BleClient {
                 return;
             }
             DiagLogger.log("BVM02_HIST", "Starting Cmd 0x02 history sync: " + pendingV1Slots.size()
-                    + " hour page(s) since watermark=" + watermarkMs);
+                    + " hour page(s) since histSyncMs=" + watermarkMs);
             listener.onHistorySyncProgress(activeSensor, true, 0, pendingV1Slots.size(),
                     "Syncing " + pendingV1Slots.size() + "h of 24/7 BVM02 history...");
         } else {
@@ -974,6 +974,7 @@ public final class BleClient {
         if (!historySyncInProgress || !isGattTransportReady()) {
             return;
         }
+        rxAssembler.reset();
         if (!historyUseV2) {
             if (pendingV1Slots.isEmpty() || historyPagesRequested >= MAX_HISTORY_PAGES_PER_SYNC) {
                 finishHistorySyncInternal(null);
@@ -1015,9 +1016,11 @@ public final class BleClient {
 
         if (historyPagesLoggedRaw < 3) {
             historyPagesLoggedRaw++;
-            DiagLogger.log("BVM02_HIST", String.format(Locale.US,
+            String line = String.format(Locale.US,
                     "RX history page #%d cmd=0x%02X len=%d crcOk=%s raw=[%s]",
-                    historyPagesRequested, f.cmd, f.payload.length, f.checksumValid, f.rawHex));
+                    historyPagesRequested, f.cmd, f.payload.length, f.checksumValid, f.rawHex);
+            DiagLogger.log("BVM02_HIST", line);
+            handoffStore.appendSyncLog("UI_SYNC " + line);
         }
 
         boolean is24V = activeSensor != null && activeSensor.resolveIs24V(lastHardware24V);
@@ -1047,6 +1050,13 @@ public final class BleClient {
         activeV1Slot = null;
         pendingV1Slots.clear();
 
+        long maxFlashMs = handoffStore.getLastHistorySyncEpochMs();
+        int flashPts = collectedHistory.size();
+        for (int i = 0; i < collectedHistory.size(); i++) {
+            long t = collectedHistory.get(i).epochMs;
+            if (t > maxFlashMs) maxFlashMs = t;
+        }
+
         // Include the latest live reading (with temperature!) alongside historical points
         if (lastReading != null) {
             boolean is24V = activeSensor != null && activeSensor.resolveIs24V(lastHardware24V);
@@ -1061,12 +1071,14 @@ public final class BleClient {
 
         Bvm02HandoffStore.MergeResult merged = handoffStore.mergeHistorySamples(collectedHistory);
         collectedHistory.clear();
-        writeHandoffLatest(activeSensor, merged.totalCount, merged.addedCount, merged.newestEpochMs, "ui_sync");
+        writeHandoffLatest(activeSensor, merged.totalCount, merged.addedCount, merged.newestEpochMs, maxFlashMs, "ui_sync");
 
         String msg = customSummary != null
                 ? customSummary
                 : ("Synced +" + merged.addedCount + " pts (" + merged.totalCount + " stored for HA)");
-        DiagLogger.log("BVM02_HIST", "History sync complete: " + msg);
+        DiagLogger.log("BVM02_HIST", "History sync complete (flashPts=" + flashPts + "): " + msg);
+        handoffStore.appendSyncLog("UI_SYNC DONE pages=" + historyPagesRequested
+                + " flashPts=" + flashPts + " added=" + merged.addedCount + " total=" + merged.totalCount);
         listener.onHistorySyncProgress(activeSensor, false, merged.addedCount, merged.totalCount, msg);
     }
 
@@ -1282,10 +1294,12 @@ public final class BleClient {
         Bvm02HandoffStore.LatestSnapshot prev = handoffStore.readLatest();
         int total = prev != null ? prev.historySamplesTotal : 0;
         long lastHistMs = prev != null ? prev.lastHistoryEpochMs : 0L;
-        writeHandoffLatest(sensor, total, 0, lastHistMs, source);
+        long lastHistSyncMs = prev != null ? prev.lastHistorySyncEpochMs : 0L;
+        writeHandoffLatest(sensor, total, 0, lastHistMs, lastHistSyncMs, source);
     }
 
-    private void writeHandoffLatest(SensorConfig sensor, int totalHist, int addedHist, long lastHistMs, String source) {
+    private void writeHandoffLatest(SensorConfig sensor, int totalHist, int addedHist,
+                                    long lastHistMs, long lastHistSyncMs, String source) {
         if (sensor == null) return;
         Bvm02Protocol.RealtimeReading r = lastReading;
         boolean is24V = sensor.resolveIs24V(r != null && r.hardwareIs24V);
@@ -1293,6 +1307,8 @@ public final class BleClient {
         int soc = cv > 0 ? Bvm02Protocol.computeStateOfChargePercent(cv, is24V) : 0;
         String status = cv > 0 ? Bvm02Protocol.classifyVoltageStatus(cv, is24V).label : "";
         long nowMs = System.currentTimeMillis();
+        Bvm02HandoffStore.LatestSnapshot prev = handoffStore.readLatest();
+        long syncedAt = addedHist > 0 ? nowMs : (prev != null ? prev.syncedAtMs : nowMs);
         handoffStore.writeLatest(new Bvm02HandoffStore.LatestSnapshot(
                 sensor.mac,
                 sensor.getDisplayName(),
@@ -1305,8 +1321,9 @@ public final class BleClient {
                 r != null ? r.tempCelsius : 0,
                 is24V,
                 nowMs,
-                addedHist > 0 ? nowMs : (handoffStore.readLatest() != null ? handoffStore.readLatest().syncedAtMs : nowMs),
+                syncedAt,
                 lastHistMs,
+                lastHistSyncMs,
                 totalHist,
                 addedHist,
                 source

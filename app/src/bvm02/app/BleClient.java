@@ -48,8 +48,11 @@ public final class BleClient {
     private static final long GATT_OP_TIMEOUT_MS = 3500L;
     private static final long CONNECT_TIMEOUT_MS = 15000L;
     private static final long HISTORY_PAGE_TIMEOUT_MS = 2800L;
-    private static final int MAX_HISTORY_PAGES_PER_SYNC = 48;
-    private static final int MAX_HISTORY_DAYS_BACK = 7;
+    private static final int MAX_HISTORY_PAGES_INCREMENTAL = Bvm02Protocol.MAX_HISTORY_HOURS_INCREMENTAL;
+    private static final int MAX_HISTORY_PAGES_FULL = Bvm02Protocol.MAX_HISTORY_HOURS_FULL;
+    private static final int MAX_HISTORY_DAYS_INCREMENTAL = 7;
+    private static final int MAX_HISTORY_DAYS_FULL = 30;
+    private static final int MAX_CONSECUTIVE_EMPTY_V2_PAGES = 6;
 
     public enum ConnState {
         DISCONNECTED,
@@ -91,6 +94,48 @@ public final class BleClient {
         }
     }
 
+    public static final class HistorySyncStatus {
+        public final boolean inProgress;
+        public final boolean fullMode;
+        public final boolean cancelled;
+        public final int pagesDone;
+        public final int pagesTarget;
+        public final int samplesFound;
+        public final int addedSamples;
+        public final int totalSamples;
+        public final long oldestEpochMs;
+        public final int negotiatedMtu;
+        public final String protocolLabel;
+        public final String summary;
+
+        public HistorySyncStatus(
+                boolean inProgress,
+                boolean fullMode,
+                boolean cancelled,
+                int pagesDone,
+                int pagesTarget,
+                int samplesFound,
+                int addedSamples,
+                int totalSamples,
+                long oldestEpochMs,
+                int negotiatedMtu,
+                String protocolLabel,
+                String summary) {
+            this.inProgress = inProgress;
+            this.fullMode = fullMode;
+            this.cancelled = cancelled;
+            this.pagesDone = pagesDone;
+            this.pagesTarget = pagesTarget;
+            this.samplesFound = samplesFound;
+            this.addedSamples = addedSamples;
+            this.totalSamples = totalSamples;
+            this.oldestEpochMs = oldestEpochMs;
+            this.negotiatedMtu = negotiatedMtu;
+            this.protocolLabel = protocolLabel != null ? protocolLabel : "";
+            this.summary = summary != null ? summary : "";
+        }
+    }
+
     public interface Listener {
         void onScanStateChanged(boolean scanning, String summary);
         void onScanResultsUpdated(List<ScannedDevice> devices);
@@ -99,13 +144,15 @@ public final class BleClient {
                                boolean resolvedIs24V, int socPercent, Bvm02Protocol.HealthStatus health);
         void onSensorMetadataUpdated(SensorConfig sensor, float fwVersion, int hwVersion, String remoteName);
         void onPasswordResult(SensorConfig sensor, boolean accepted);
-        void onHistorySyncProgress(SensorConfig sensor, boolean inProgress, int addedSamples, int totalSamples, String summary);
+        void onHistorySyncProgress(SensorConfig sensor, HistorySyncStatus status);
     }
 
     private enum OpKind {
+        REQUEST_MTU,
         ENABLE_NOTIFY,
         READ_CHAR,
-        WRITE_CHAR
+        WRITE_CHAR,
+        SYNC_TIME
     }
 
     private static final class GattOp {
@@ -144,6 +191,9 @@ public final class BleClient {
     private SensorConfig activeSensor = null;
     private String activeMac = "";
     private boolean gattReady = false;
+    private int negotiatedMtu = 23;
+    private boolean isMtuMode = false;
+    private String lastHandshakeNote = "";
     private final Map<UUID, Integer> discoveredCharProps = new LinkedHashMap<UUID, Integer>();
     private final Bvm02Protocol.FrameAssembler rxAssembler = new Bvm02Protocol.FrameAssembler();
 
@@ -163,9 +213,22 @@ public final class BleClient {
     private final List<GattOp> opQueue = new ArrayList<GattOp>();
     private GattOp inflightOp = null;
 
-    // Incremental Phase 2 history download state
+    // Flash history download state (incremental 24/7 or full Sync All)
     private boolean historySyncInProgress = false;
+    private boolean historyFullMode = false;
     private boolean historyUseV2 = false;
+    private boolean historyTriedFallback = false;
+    private int historyMaxPages = MAX_HISTORY_PAGES_INCREMENTAL;
+    private int historyTargetPages = 0;
+    private int historyPagesCompleted = 0;
+    private int historyPageRetries = 0;
+    private int historyConsecutiveEmpty = 0;
+    private long historyWatermarkMs = 0L;
+    private long historyPrevGtm = -1L;
+    private long historyPrevPageStartMs = 0L;
+    private long historyOldestEpochMs = 0L;
+    private long historySyncStartWallMs = 0L;
+    private StringBuilder uiSyncLog = null;
     private final List<Bvm02Protocol.HistoryV1Slot> pendingV1Slots = new ArrayList<Bvm02Protocol.HistoryV1Slot>();
     private Bvm02Protocol.HistoryV1Slot activeV1Slot = null;
     private int activeV2Index = 0;
@@ -247,6 +310,18 @@ public final class BleClient {
         return historySyncInProgress;
     }
 
+    public boolean isFullHistorySyncActive() {
+        return historySyncInProgress && historyFullMode;
+    }
+
+    public int getNegotiatedMtu() {
+        return negotiatedMtu;
+    }
+
+    public boolean isMtuMode() {
+        return isMtuMode;
+    }
+
     public String buildHardwareSummary() {
         refreshAdapterReferences();
         StringBuilder sb = new StringBuilder(520);
@@ -289,7 +364,8 @@ public final class BleClient {
                 .append("  Bonded=").append(bondedCount).append('\n');
         sb.append("BLE Transport: HMG-API Native @hmgapi-ble (")
                 .append(sessionOpen ? "OPEN" : "STANDBY")
-                .append(", owner_ble=").append(ownerBle != null ? ownerBle : "unknown").append(")\n");
+                .append(", owner_ble=").append(ownerBle != null ? ownerBle : "unknown")
+                .append(", MTU=").append(negotiatedMtu).append(")\n");
         sb.append("GATT Session: ").append(connState.name())
                 .append(activeSensor != null ? (" (" + activeSensor.mac + ")") : "")
                 .append("  |  Reads=").append(rxReadCount)
@@ -347,6 +423,17 @@ public final class BleClient {
                                 public void run() {
                                     if (bleSession != holder[0]) return;
                                     handleConnectionState(mac, connected, handleOrReason);
+                                }
+                            });
+                        }
+
+                        @Override
+                        public void onMtuChanged(final String mac, final int mtu) {
+                            mainHandler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (bleSession != holder[0]) return;
+                                    handleMtuChanged(mac, mtu);
                                 }
                             });
                         }
@@ -701,6 +788,9 @@ public final class BleClient {
         activeFwVersion = 0.0f;
         activeHwVersion = 0;
         activeRemoteName = sensor.advertisedName;
+        negotiatedMtu = 23;
+        isMtuMode = false;
+        lastHandshakeNote = "";
         lastReading = null;
         rxAssembler.reset();
 
@@ -751,10 +841,27 @@ public final class BleClient {
                 if (handleOrReason != 0x16) {
                     gattErrorCount++;
                 }
+                if (historySyncInProgress && !collectedHistory.isEmpty()) {
+                    finishHistorySyncInternal(true, "Link lost — saved partial history");
+                }
                 flushLatestToHandoff(prev, "live_disconnect");
                 closeGattInternal();
                 updateConnState(ConnState.DISCONNECTED, prev, "Disconnected");
             }
+        }
+    }
+
+    private void handleMtuChanged(String mac, int mtu) {
+        if (activeSensor != null && mac != null && mac.equalsIgnoreCase(activeMac)) {
+            negotiatedMtu = Math.max(23, mtu);
+            isMtuMode = (negotiatedMtu > 23);
+            lastHandshakeNote = "mtu=" + negotiatedMtu + " isMtu=" + isMtuMode;
+            DiagLogger.log("GATT_MTU", "@hmgapi-ble MTU negotiated: " + negotiatedMtu
+                    + " (isMtu=" + isMtuMode + ")");
+            listener.onSensorMetadataUpdated(activeSensor, activeFwVersion, activeHwVersion, activeRemoteName);
+        }
+        if (inflightOp != null && inflightOp.kind == OpKind.REQUEST_MTU) {
+            completeInflightOp();
         }
     }
 
@@ -776,9 +883,12 @@ public final class BleClient {
         }
 
         gattReady = true;
-        DiagLogger.log("GATT_SVC", "@hmgapi-ble GATT ready on " + activeMac + " (mtu=" + mtu
+        negotiatedMtu = Math.max(23, mtu);
+        isMtuMode = (negotiatedMtu > 23);
+        lastHandshakeNote = "initMtu=" + negotiatedMtu;
+        DiagLogger.log("GATT_SVC", "@hmgapi-ble GATT ready on " + activeMac + " (mtu=" + negotiatedMtu
                 + ", chars=" + discoveredCharProps.size() + ")");
-        updateConnState(ConnState.HANDSHAKING, activeSensor, "Initializing BVM02 GATT channels...");
+        updateConnState(ConnState.HANDSHAKING, activeSensor, "Negotiating MTU & BVM02 channels...");
         enqueueInitialHandshakeOps(
                 activeSensor,
                 discoveredCharProps.containsKey(Bvm02Protocol.UUID_CMD_NOTIFY),
@@ -819,6 +929,9 @@ public final class BleClient {
                 SensorConfig prev = activeSensor;
                 DiagLogger.log("GATT", "Manual disconnect requested"
                         + (prev != null ? (" for " + prev.mac) : ""));
+                if (historySyncInProgress && !collectedHistory.isEmpty()) {
+                    finishHistorySyncInternal(true, "Disconnected — saved partial history");
+                }
                 flushLatestToHandoff(prev, "live_manual_disconnect");
                 closeGattInternal();
                 updateConnState(ConnState.DISCONNECTED, prev, "Disconnected");
@@ -841,6 +954,9 @@ public final class BleClient {
 
     private void shutdownOnMain() {
         stopScanInternal(false);
+        if (historySyncInProgress && !collectedHistory.isEmpty()) {
+            finishHistorySyncInternal(true, "Saved partial history before backgrounding");
+        }
         flushLatestToHandoff(activeSensor, "live_shutdown");
         closeGattInternal();
         Ble s = bleSession;
@@ -865,6 +981,8 @@ public final class BleClient {
         boolean wasActive = gattReady || connState != ConnState.DISCONNECTED;
         String macToDrop = activeMac;
         gattReady = false;
+        negotiatedMtu = 23;
+        isMtuMode = false;
         discoveredCharProps.clear();
 
         if (wasActive && bleSession != null && bleSession.isOpen() && !macToDrop.isEmpty()) {
@@ -880,6 +998,9 @@ public final class BleClient {
                                             boolean hasVersionFff1,
                                             boolean hasNameFff6,
                                             boolean hasWriteFff3) {
+        // Match official vendor sequence: negotiate ATT MTU=200 BEFORE enabling 0xFFF4 notify & syncing clock.
+        enqueueOp(new GattOp(OpKind.REQUEST_MTU, null, null,
+                "Request MTU " + Bvm02Protocol.BVM02_REQUESTED_MTU));
         if (hasNotifyFff4) {
             enqueueOp(new GattOp(OpKind.ENABLE_NOTIFY, Bvm02Protocol.UUID_CMD_NOTIFY, null, "Enable 0xFFF4 Notify"));
         }
@@ -890,7 +1011,8 @@ public final class BleClient {
             enqueueOp(new GattOp(OpKind.READ_CHAR, Bvm02Protocol.UUID_DEVICE_NAME, null, "Read 0xFFF6 Name"));
         }
         if (hasWriteFff3) {
-            enqueueCommandFrames(Bvm02Protocol.buildSyncTimeCmd(System.currentTimeMillis(), false), "Cmd 0x01 SyncTime");
+            // Built dynamically in pumpNextOp() after onMtuChanged sets isMtuMode (GMT when MTU > 23)
+            enqueueOp(new GattOp(OpKind.SYNC_TIME, Bvm02Protocol.UUID_CMD_WRITE, null, "Cmd 0x01 SyncTime"));
             if (Bvm02Protocol.isValidPin(sensor.pin)) {
                 enqueueCommandFrames(Bvm02Protocol.buildVerifyPasswordCmd(sensor.pin), "Cmd 0x36 VerifyPIN");
             }
@@ -913,61 +1035,153 @@ public final class BleClient {
     }
 
     /**
-     * Triggers an incremental download of stored 2-minute BVM02 voltage history over the active
-     * GATT session (Cmd 0x02 for FW &lt; 2.0, Cmd 0x30 for FW &gt;= 2.0) and persists it to
-     * {@link Bvm02HandoffStore} for Home Assistant ingestion.
+     * Triggers an incremental download (up to 7 days since last flash sync) of stored BVM02 voltage
+     * history over the active GATT session and persists it to {@link Bvm02HandoffStore}.
      */
     public void requestHistorySync() {
+        startHistorySyncRequest(false);
+    }
+
+    /**
+     * Triggers a full flash-history download (ignoring incremental watermark, up to 30+ days until
+     * sensor end-of-history sentinel) and marks backfill pending so Home Assistant drains all
+     * historical samples.
+     */
+    public void requestFullHistorySync() {
+        startHistorySyncRequest(true);
+    }
+
+    /**
+     * Cancels an active manual history sync and persists any pages already downloaded so partial
+     * progress is never lost.
+     */
+    public void cancelHistorySync() {
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (!historySyncInProgress) return;
+                DiagLogger.log("BVM02_HIST", "User cancelled history sync at page "
+                        + historyPagesCompleted + " (" + collectedHistory.size() + " pts collected).");
+                finishHistorySyncInternal(true, null);
+            }
+        });
+    }
+
+    private void startHistorySyncRequest(final boolean fullMode) {
         mainHandler.post(new Runnable() {
             @Override
             public void run() {
                 if (!isGattTransportReady() || activeSensor == null) {
-                    listener.onHistorySyncProgress(activeSensor, false, 0, 0, "Connect to a BVM02 sensor first");
+                    listener.onHistorySyncProgress(activeSensor, new HistorySyncStatus(
+                            false, fullMode, false, 0, 0, 0, 0, 0, 0L, negotiatedMtu, "",
+                            "Connect to a BVM02 sensor first"));
                     return;
                 }
                 if (!discoveredCharProps.containsKey(Bvm02Protocol.UUID_CMD_WRITE)
                         || !discoveredCharProps.containsKey(Bvm02Protocol.UUID_CMD_NOTIFY)) {
-                    listener.onHistorySyncProgress(activeSensor, false, 0, 0, "Sensor missing 0xFFF3/0xFFF4 command channel");
+                    listener.onHistorySyncProgress(activeSensor, new HistorySyncStatus(
+                            false, fullMode, false, 0, 0, 0, 0, 0, 0L, negotiatedMtu, "",
+                            "Sensor missing 0xFFF3/0xFFF4 command channel"));
                     return;
                 }
                 if (historySyncInProgress) {
                     return;
                 }
-                startHistorySyncInternal();
+                startHistorySyncInternal(fullMode);
             }
         });
     }
 
-    private void startHistorySyncInternal() {
+    private void startHistorySyncInternal(boolean fullMode) {
         historySyncInProgress = true;
-        historyUseV2 = (activeFwVersion >= 2.0f);
+        historyFullMode = fullMode;
+        historyUseV2 = (isMtuMode || activeFwVersion >= 2.0f);
+        historyTriedFallback = false;
         historySyncNowMs = System.currentTimeMillis();
+        historySyncStartWallMs = historySyncNowMs;
+        historyMaxPages = fullMode ? MAX_HISTORY_PAGES_FULL : MAX_HISTORY_PAGES_INCREMENTAL;
         historyPagesRequested = 0;
+        historyPagesCompleted = 0;
+        historyPageRetries = 0;
+        historyConsecutiveEmpty = 0;
         historyPagesLoggedRaw = 0;
+        historyPrevGtm = -1L;
+        historyPrevPageStartMs = 0L;
+        historyOldestEpochMs = 0L;
         collectedHistory.clear();
         pendingV1Slots.clear();
         activeV1Slot = null;
         activeV2Index = 0;
+        historyWatermarkMs = fullMode ? 0L : handoffStore.getLastHistorySyncEpochMs();
 
-        long watermarkMs = handoffStore.getLastHistorySyncEpochMs();
+        uiSyncLog = new StringBuilder(1024);
+        uiSyncLog.append("=== UI_SYNC v").append(Bvm02Protocol.APP_VERSION)
+                .append(" mode=").append(fullMode ? "SYNC_ALL" : "SYNC_24_7")
+                .append(" mac=").append(activeMac)
+                .append(" fw=").append(String.format(Locale.US, "%.2f", activeFwVersion))
+                .append(" mtu=").append(negotiatedMtu)
+                .append(" isMtu=").append(isMtuMode)
+                .append(" cmd=").append(historyUseV2 ? "0x30" : "0x02")
+                .append(" wm=").append(historyWatermarkMs)
+                .append(" (").append(lastHandshakeNote).append(") ===\n");
+
         if (!historyUseV2) {
-            pendingV1Slots.addAll(Bvm02Protocol.planHistoryV1Pages(
-                    watermarkMs, historySyncNowMs, TimeZone.getDefault(),
-                    MAX_HISTORY_PAGES_PER_SYNC, MAX_HISTORY_DAYS_BACK));
+            planV1SlotsForCurrentMode();
             if (pendingV1Slots.isEmpty()) {
-                finishHistorySyncInternal("History already up to date");
+                finishHistorySyncInternal(false, "History already up to date");
                 return;
             }
-            DiagLogger.log("BVM02_HIST", "Starting Cmd 0x02 history sync: " + pendingV1Slots.size()
-                    + " hour page(s) since histSyncMs=" + watermarkMs);
-            listener.onHistorySyncProgress(activeSensor, true, 0, pendingV1Slots.size(),
-                    "Syncing " + pendingV1Slots.size() + "h of 24/7 BVM02 history...");
+            historyTargetPages = pendingV1Slots.size();
+            DiagLogger.log("BVM02_HIST", "Starting " + (fullMode ? "Sync All" : "Sync 24/7")
+                    + " via Cmd 0x02 (MTU " + negotiatedMtu + "): " + historyTargetPages
+                    + " hour page(s), wm=" + historyWatermarkMs);
         } else {
-            DiagLogger.log("BVM02_HIST", "Starting Cmd 0x30 history sync (FW v"
-                    + String.format(Locale.US, "%.2f", activeFwVersion) + ")");
-            listener.onHistorySyncProgress(activeSensor, true, 0, 0, "Syncing 24/7 BVM02 history (v2)...");
+            if (fullMode) {
+                historyTargetPages = Bvm02Protocol.MAX_HISTORY_HOURS_VENDOR_FULL;
+            } else if (historyWatermarkMs > 0L && historySyncNowMs > historyWatermarkMs) {
+                long hrs = ((historySyncNowMs - historyWatermarkMs) / 3_600_000L) + 2L;
+                historyTargetPages = (int) Math.max(1L, Math.min(historyMaxPages, hrs));
+            } else {
+                historyTargetPages = historyMaxPages;
+            }
+            DiagLogger.log("BVM02_HIST", "Starting " + (fullMode ? "Sync All" : "Sync 24/7")
+                    + " via Cmd 0x30 (MTU " + negotiatedMtu + ", FW v"
+                    + String.format(Locale.US, "%.2f", activeFwVersion)
+                    + ", target=" + historyTargetPages + "h, wm=" + historyWatermarkMs + ")");
         }
+        emitActiveHistoryProgress("Starting " + (fullMode ? "Sync All" : "Sync 24/7") + "...");
         requestNextHistoryPage();
+    }
+
+    private void planV1SlotsForCurrentMode() {
+        pendingV1Slots.clear();
+        int maxDays = historyFullMode ? MAX_HISTORY_DAYS_FULL : MAX_HISTORY_DAYS_INCREMENTAL;
+        int maxSlots = historyFullMode ? 744 : historyMaxPages;
+        pendingV1Slots.addAll(Bvm02Protocol.planHistoryV1Pages(
+                historyWatermarkMs, historySyncNowMs, TimeZone.getDefault(), maxSlots, maxDays));
+    }
+
+    private void emitActiveHistoryProgress(String overrideSummary) {
+        String proto = historyUseV2 ? "0x30" : "0x02";
+        String summary = overrideSummary != null
+                ? overrideSummary
+                : ((historyFullMode ? "Sync All" : "Sync 24/7")
+                    + " (MTU " + negotiatedMtu + " · " + proto + "): "
+                    + historyPagesCompleted + "/" + Math.max(1, historyTargetPages) + "h · "
+                    + collectedHistory.size() + " pts");
+        listener.onHistorySyncProgress(activeSensor, new HistorySyncStatus(
+                true,
+                historyFullMode,
+                false,
+                historyPagesCompleted,
+                historyTargetPages,
+                collectedHistory.size(),
+                0,
+                0,
+                historyOldestEpochMs,
+                negotiatedMtu,
+                proto,
+                summary));
     }
 
     private void requestNextHistoryPage() {
@@ -976,8 +1190,8 @@ public final class BleClient {
         }
         rxAssembler.reset();
         if (!historyUseV2) {
-            if (pendingV1Slots.isEmpty() || historyPagesRequested >= MAX_HISTORY_PAGES_PER_SYNC) {
-                finishHistorySyncInternal(null);
+            if (pendingV1Slots.isEmpty() || historyPagesCompleted >= historyMaxPages) {
+                finishHistorySyncInternal(false, null);
                 return;
             }
             activeV1Slot = pendingV1Slots.remove(0);
@@ -985,9 +1199,12 @@ public final class BleClient {
             byte[] cmd = Bvm02Protocol.buildGetHistoryV1Cmd(activeV1Slot.daysAgo, activeV1Slot.hour);
             enqueueCommandFrames(cmd, "Cmd 0x02 Hist d=" + activeV1Slot.daysAgo + " h=" + activeV1Slot.hour);
         } else {
-            if (historyPagesRequested >= MAX_HISTORY_PAGES_PER_SYNC) {
-                finishHistorySyncInternal(null);
+            if (activeV2Index >= historyMaxPages) {
+                finishHistorySyncInternal(false, null);
                 return;
+            }
+            if (historyFullMode && activeV2Index >= historyTargetPages) {
+                historyTargetPages = Math.min(historyMaxPages, activeV2Index + 24);
             }
             historyPagesRequested++;
             byte[] cmd = Bvm02Protocol.buildGetHistoryV2Cmd(activeV2Index);
@@ -1001,11 +1218,59 @@ public final class BleClient {
         @Override
         public void run() {
             if (!historySyncInProgress) return;
-            DiagLogger.log("BVM02_HIST", "Page timeout on page #" + historyPagesRequested + "; advancing.");
+            DiagLogger.log("BVM02_HIST", "Page timeout on " + (historyUseV2 ? ("0x30 idx=" + activeV2Index) : ("0x02 page#" + historyPagesRequested)));
+            if (uiSyncLog != null) {
+                uiSyncLog.append("TIMEOUT cmd=").append(historyUseV2 ? "0x30" : "0x02")
+                        .append(" idx=").append(historyUseV2 ? activeV2Index : historyPagesRequested)
+                        .append(" retries=").append(historyPageRetries).append('\n');
+            }
             if (historyUseV2) {
-                finishHistorySyncInternal("History v2 sync stopped on timeout");
+                if (activeV2Index == 0 && !historyTriedFallback) {
+                    // Auto-fallback to legacy Cmd 0x02 if Cmd 0x30(0) didn't answer
+                    historyTriedFallback = true;
+                    historyUseV2 = false;
+                    historyPageRetries = 0;
+                    planV1SlotsForCurrentMode();
+                    historyTargetPages = pendingV1Slots.size();
+                    DiagLogger.log("BVM02_HIST", "Cmd 0x30(0) timed out — falling back to Cmd 0x02 (" + historyTargetPages + "h)");
+                    if (uiSyncLog != null) uiSyncLog.append("FALLBACK -> Cmd 0x02 slots=").append(historyTargetPages).append('\n');
+                    if (pendingV1Slots.isEmpty()) {
+                        finishHistorySyncInternal(false, "History already up to date");
+                    } else {
+                        emitActiveHistoryProgress("Switching to Cmd 0x02 fallback...");
+                        requestNextHistoryPage();
+                    }
+                } else if (historyPageRetries < 1 && isGattTransportReady()) {
+                    // Retry the current Cmd 0x30 index once on transient BLE packet drop
+                    historyPageRetries++;
+                    rxAssembler.reset();
+                    byte[] cmd = Bvm02Protocol.buildGetHistoryV2Cmd(activeV2Index);
+                    enqueueCommandFrames(cmd, "Cmd 0x30 Retry idx=" + activeV2Index);
+                    mainHandler.removeCallbacks(historyPageWatchdogRunnable);
+                    mainHandler.postDelayed(historyPageWatchdogRunnable, HISTORY_PAGE_TIMEOUT_MS);
+                } else {
+                    finishHistorySyncInternal(false, collectedHistory.isEmpty()
+                            ? "History sync timed out (no response on 0x30)"
+                            : null);
+                }
             } else {
-                requestNextHistoryPage();
+                if (historyPagesCompleted == 0 && historyPagesRequested == 1 && !historyTriedFallback) {
+                    historyTriedFallback = true;
+                    historyUseV2 = true;
+                    activeV2Index = 0;
+                    historyPageRetries = 0;
+                    historyTargetPages = historyFullMode
+                            ? Bvm02Protocol.MAX_HISTORY_HOURS_VENDOR_FULL
+                            : historyMaxPages;
+                    DiagLogger.log("BVM02_HIST", "Cmd 0x02(0) timed out — falling back to Cmd 0x30");
+                    if (uiSyncLog != null) uiSyncLog.append("FALLBACK -> Cmd 0x30\n");
+                    emitActiveHistoryProgress("Switching to Cmd 0x30 fallback...");
+                    requestNextHistoryPage();
+                } else {
+                    historyPagesCompleted++;
+                    emitActiveHistoryProgress(null);
+                    requestNextHistoryPage();
+                }
             }
         }
     };
@@ -1013,15 +1278,7 @@ public final class BleClient {
     private void handleHistoryFrame(Bvm02Protocol.DecodedFrame f) {
         if (!historySyncInProgress) return;
         mainHandler.removeCallbacks(historyPageWatchdogRunnable);
-
-        if (historyPagesLoggedRaw < 3) {
-            historyPagesLoggedRaw++;
-            String line = String.format(Locale.US,
-                    "RX history page #%d cmd=0x%02X len=%d crcOk=%s raw=[%s]",
-                    historyPagesRequested, f.cmd, f.payload.length, f.checksumValid, f.rawHex);
-            DiagLogger.log("BVM02_HIST", line);
-            handoffStore.appendSyncLog("UI_SYNC " + line);
-        }
+        historyPageRetries = 0;
 
         boolean is24V = activeSensor != null && activeSensor.resolveIs24V(lastHardware24V);
         if (f.cmd == Bvm02Protocol.CMD_GET_HISTORY_V1 && !historyUseV2) {
@@ -1029,28 +1286,96 @@ public final class BleClient {
             int reqH = activeV1Slot != null ? activeV1Slot.hour : 0;
             Bvm02Protocol.HistoryPage page = Bvm02Protocol.parseHistoryV1Response(
                     f, reqD, reqH, historySyncNowMs, TimeZone.getDefault(), is24V);
-            collectedHistory.addAll(page.samples);
+            logHistoryPageIfNeeded(f, page, historyPagesCompleted);
+            collectPageSamples(page);
+            historyPagesCompleted++;
+            emitActiveHistoryProgress(null);
             requestNextHistoryPage();
         } else if (f.cmd == Bvm02Protocol.CMD_GET_HISTORY_V2 && historyUseV2) {
             Bvm02Protocol.HistoryPage page = Bvm02Protocol.parseHistoryV2Response(
-                    f, activeV2Index, historySyncNowMs, is24V);
-            collectedHistory.addAll(page.samples);
+                    f, activeV2Index, historySyncNowMs, is24V, historyPrevGtm, historyPrevPageStartMs);
+            logHistoryPageIfNeeded(f, page, activeV2Index);
+            collectPageSamples(page);
+
+            if (page.gtmHour >= 0L && page.pageStartEpochMs > 0L) {
+                historyPrevGtm = page.gtmHour;
+                historyPrevPageStartMs = page.pageStartEpochMs;
+            }
+            boolean wasPageZero = (activeV2Index == 0);
             activeV2Index = page.nextRecordIndex;
-            if (page.endOfHistory) {
-                finishHistorySyncInternal(null);
+            historyPagesCompleted++;
+            if (historyPagesCompleted > historyTargetPages) {
+                historyTargetPages = Math.min(historyMaxPages, historyPagesCompleted + 24);
+            }
+
+            if (page.samples.isEmpty()) {
+                if (!wasPageZero) historyConsecutiveEmpty++;
+            } else {
+                historyConsecutiveEmpty = 0;
+            }
+
+            boolean caughtUpWatermark = !historyFullMode
+                    && historyWatermarkMs > 0L
+                    && page.pageStartEpochMs > 0L
+                    && (page.pageStartEpochMs + 3_600_000L) < historyWatermarkMs;
+
+            emitActiveHistoryProgress(null);
+
+            if (page.endOfHistory || caughtUpWatermark || historyConsecutiveEmpty >= MAX_CONSECUTIVE_EMPTY_V2_PAGES) {
+                if (uiSyncLog != null) {
+                    uiSyncLog.append("STOP_V2 idx=").append(activeV2Index)
+                            .append(" end=").append(page.endOfHistory)
+                            .append(" caughtUp=").append(caughtUpWatermark)
+                            .append(" emptyRun=").append(historyConsecutiveEmpty).append('\n');
+                }
+                finishHistorySyncInternal(false, null);
             } else {
                 requestNextHistoryPage();
             }
         }
     }
 
-    private void finishHistorySyncInternal(String customSummary) {
+    private void logHistoryPageIfNeeded(Bvm02Protocol.DecodedFrame f, Bvm02Protocol.HistoryPage page, int idx) {
+        if (historyPagesLoggedRaw >= 3) return;
+        historyPagesLoggedRaw++;
+        String preview = f.rawHex.length() > 140 ? (f.rawHex.substring(0, 140) + "...") : f.rawHex;
+        String line = String.format(Locale.US,
+                "RX_PAGE #%d idx=%d cmd=0x%02X len=%d crc=%s gtm=0x%08X (%d -> %s) pts=%d end=%s raw=[%s]",
+                historyPagesLoggedRaw, idx, f.cmd, f.payload.length, f.checksumValid,
+                page.gtmHour & 0xFFFFFFFFL, page.gtmHour, Bvm02Protocol.formatUtcHour(page.pageStartEpochMs),
+                page.samples.size(), page.endOfHistory, preview);
+        DiagLogger.log("BVM02_HIST", line);
+        if (uiSyncLog != null) {
+            uiSyncLog.append(line).append('\n');
+        }
+    }
+
+    private void collectPageSamples(Bvm02Protocol.HistoryPage page) {
+        if (page == null || page.samples.isEmpty()) return;
+        for (int i = 0; i < page.samples.size(); i++) {
+            Bvm02Protocol.HistorySample s = page.samples.get(i);
+            collectedHistory.add(s);
+            if (historyOldestEpochMs == 0L || s.epochMs < historyOldestEpochMs) {
+                historyOldestEpochMs = s.epochMs;
+            }
+        }
+    }
+
+    private void finishHistorySyncInternal(boolean cancelled, String customSummary) {
         mainHandler.removeCallbacks(historyPageWatchdogRunnable);
+        boolean wasFull = historyFullMode;
+        String proto = historyUseV2 ? "0x30" : "0x02";
+        int donePages = historyPagesCompleted;
+        int targetPages = Math.max(donePages, historyTargetPages);
+        long oldestMs = historyOldestEpochMs;
+
         historySyncInProgress = false;
+        historyFullMode = false;
         activeV1Slot = null;
         pendingV1Slots.clear();
 
-        long maxFlashMs = handoffStore.getLastHistorySyncEpochMs();
+        Bvm02HandoffStore.LatestSnapshot prevSnap = handoffStore.readLatest();
+        long maxFlashMs = prevSnap != null ? prevSnap.lastHistorySyncEpochMs : 0L;
         int flashPts = collectedHistory.size();
         for (int i = 0; i < collectedHistory.size(); i++) {
             long t = collectedHistory.get(i).epochMs;
@@ -1071,31 +1396,87 @@ public final class BleClient {
 
         Bvm02HandoffStore.MergeResult merged = handoffStore.mergeHistorySamples(collectedHistory);
         collectedHistory.clear();
-        writeHandoffLatest(activeSensor, merged.totalCount, merged.addedCount, merged.newestEpochMs, maxFlashMs, "ui_sync");
 
-        String msg = customSummary != null
-                ? customSummary
-                : ("Synced +" + merged.addedCount + " pts (" + merged.totalCount + " stored for HA)");
-        DiagLogger.log("BVM02_HIST", "History sync complete (flashPts=" + flashPts + "): " + msg);
-        handoffStore.appendSyncLog("UI_SYNC DONE pages=" + historyPagesRequested
-                + " flashPts=" + flashPts + " added=" + merged.addedCount + " total=" + merged.totalCount);
-        listener.onHistorySyncProgress(activeSensor, false, merged.addedCount, merged.totalCount, msg);
+        long doneWallMs = System.currentTimeMillis();
+        long earliestMs = merged.earliestEpochMs > 0L
+                ? merged.earliestEpochMs
+                : (prevSnap != null ? prevSnap.earliestHistoryEpochMs : 0L);
+        long backfillAtMs = prevSnap != null ? prevSnap.backfillAtMs : 0L;
+        if (merged.backfilledOlder || (wasFull && merged.totalCount > 0)) {
+            backfillAtMs = doneWallMs;
+        }
+
+        String source = wasFull
+                ? (cancelled ? "ui_sync_all_partial" : "ui_sync_all")
+                : (cancelled ? "ui_sync_partial" : "ui_sync");
+        writeHandoffLatest(activeSensor, merged.totalCount, merged.addedCount,
+                merged.newestEpochMs, maxFlashMs, earliestMs, backfillAtMs, source);
+
+        String modeName = wasFull ? "Sync All" : "Sync 24/7";
+        String msg;
+        if (customSummary != null) {
+            msg = customSummary;
+        } else if (cancelled) {
+            msg = modeName + " stopped (" + donePages + "h): saved +" + merged.addedCount
+                    + " new (" + merged.totalCount + " stored)";
+        } else {
+            msg = modeName + " done (" + donePages + "h · MTU " + negotiatedMtu + "): +"
+                    + merged.addedCount + " new (" + merged.totalCount + " stored for HA)";
+        }
+
+        DiagLogger.log("BVM02_HIST", "History sync complete (flashPts=" + flashPts
+                + ", elapsed=" + (doneWallMs - historySyncStartWallMs) + "ms): " + msg);
+        if (uiSyncLog != null) {
+            uiSyncLog.append("DONE cancelled=").append(cancelled)
+                    .append(" pages=").append(donePages)
+                    .append(" flashPts=").append(flashPts)
+                    .append(" added=").append(merged.addedCount)
+                    .append(" total=").append(merged.totalCount)
+                    .append(" oldest=").append(Bvm02Protocol.formatUtcHour(earliestMs))
+                    .append(" backfillAt=").append(backfillAtMs)
+                    .append(" elapsed=").append(doneWallMs - historySyncStartWallMs).append("ms\n");
+            handoffStore.appendSyncLog(uiSyncLog.toString());
+            uiSyncLog = null;
+        }
+
+        listener.onHistorySyncProgress(activeSensor, new HistorySyncStatus(
+                false,
+                wasFull,
+                cancelled,
+                donePages,
+                targetPages,
+                flashPts,
+                merged.addedCount,
+                merged.totalCount,
+                oldestMs > 0L ? oldestMs : earliestMs,
+                negotiatedMtu,
+                proto,
+                msg));
     }
 
     private void cancelHistorySyncInternal(String reason) {
         mainHandler.removeCallbacks(historyPageWatchdogRunnable);
         boolean wasRunning = historySyncInProgress;
+        boolean wasFull = historyFullMode;
+        int donePages = historyPagesCompleted;
+        int targetPages = historyTargetPages;
+        String proto = historyUseV2 ? "0x30" : "0x02";
         historySyncInProgress = false;
+        historyFullMode = false;
         activeV1Slot = null;
         pendingV1Slots.clear();
         collectedHistory.clear();
+        uiSyncLog = null;
         if (wasRunning && reason != null) {
-            listener.onHistorySyncProgress(activeSensor, false, 0, 0, reason);
+            listener.onHistorySyncProgress(activeSensor, new HistorySyncStatus(
+                    false, wasFull, true, donePages, targetPages, 0, 0, 0, historyOldestEpochMs,
+                    negotiatedMtu, proto, reason));
         }
     }
 
     private void enqueueCommandFrames(byte[] fullFrame, String label) {
-        List<byte[]> chunks = Bvm02Protocol.splitIntoBleChunks(fullFrame, Bvm02Protocol.BLE_ATT_DEFAULT_PAYLOAD);
+        int maxChunk = Math.max(Bvm02Protocol.BLE_ATT_DEFAULT_PAYLOAD, negotiatedMtu - 3);
+        List<byte[]> chunks = Bvm02Protocol.splitIntoBleChunks(fullFrame, maxChunk);
         for (int i = 0; i < chunks.size(); i++) {
             enqueueOp(new GattOp(OpKind.WRITE_CHAR, Bvm02Protocol.UUID_CMD_WRITE, chunks.get(i),
                     label + (chunks.size() > 1 ? (" [" + (i + 1) + "/" + chunks.size() + "]") : "")));
@@ -1163,12 +1544,28 @@ public final class BleClient {
         }
 
         GattOp op = opQueue.remove(0);
+        if (op.kind == OpKind.REQUEST_MTU) {
+            inflightOp = op;
+            DiagLogger.log("GATT_OP", op.label + " -> @hmgapi-ble REQUEST_MTU " + Bvm02Protocol.BVM02_REQUESTED_MTU);
+            boolean sent = bleSession.requestMtu(activeMac, Bvm02Protocol.BVM02_REQUESTED_MTU);
+            if (!sent) {
+                gattErrorCount++;
+                inflightOp = null;
+                pumpNextOp();
+                return;
+            }
+            mainHandler.removeCallbacks(opWatchdogRunnable);
+            mainHandler.postDelayed(opWatchdogRunnable, GATT_OP_TIMEOUT_MS);
+            return;
+        }
+
         if (!discoveredCharProps.containsKey(op.charUuid)) {
             pumpNextOp();
             return;
         }
         // Extra safety check: never allow writes to 0xFFF1 (firmware OTA)
-        if (op.kind == OpKind.WRITE_CHAR && Bvm02Protocol.UUID_VERSION_INFO.equals(op.charUuid)) {
+        if ((op.kind == OpKind.WRITE_CHAR || op.kind == OpKind.SYNC_TIME)
+                && Bvm02Protocol.UUID_VERSION_INFO.equals(op.charUuid)) {
             DiagLogger.log("GATT_ERR", "Blocked write to read-only characteristic 0xFFF1");
             pumpNextOp();
             return;
@@ -1182,12 +1579,22 @@ public final class BleClient {
             sent = bleSession.enableNotifications(activeMac, u4);
         } else if (op.kind == OpKind.READ_CHAR) {
             sent = bleSession.readCharacteristic(activeMac, u4);
+        } else if (op.kind == OpKind.SYNC_TIME) {
+            byte[] frame = Bvm02Protocol.buildSyncTimeCmd(System.currentTimeMillis(), isMtuMode);
+            Integer propsObj = discoveredCharProps.get(op.charUuid);
+            int props = propsObj != null ? propsObj.intValue() : 0x08;
+            boolean withRsp = (props & 0x08) != 0 || (props & 0x04) == 0;
+            DiagLogger.log("GATT_TX", op.label + " (gmt=" + isMtuMode + ", " + frame.length + "B): "
+                    + Bvm02Protocol.bytesToHex(frame) + " -> @hmgapi-ble");
+            sent = bleSession.writeCharacteristic(activeMac, u4, frame, withRsp);
         } else if (op.kind == OpKind.WRITE_CHAR) {
             Integer propsObj = discoveredCharProps.get(op.charUuid);
             int props = propsObj != null ? propsObj.intValue() : 0x08;
             boolean withRsp = (props & 0x08) != 0 || (props & 0x04) == 0;
-            DiagLogger.log("GATT_TX", op.label + " (" + op.writePayload.length + "B): "
-                    + Bvm02Protocol.bytesToHex(op.writePayload) + " -> @hmgapi-ble");
+            if (!historySyncInProgress || historyPagesRequested <= 3) {
+                DiagLogger.log("GATT_TX", op.label + " (" + op.writePayload.length + "B): "
+                        + Bvm02Protocol.bytesToHex(op.writePayload) + " -> @hmgapi-ble");
+            }
             sent = bleSession.writeCharacteristic(activeMac, u4, op.writePayload, withRsp);
         }
 
@@ -1275,8 +1682,11 @@ public final class BleClient {
             DiagLogger.log("BVM02_RX", String.format(Locale.US,
                     "Frame cmd=0x%02X payloadLen=%d crcOk=%s raw=[%s]",
                     f.cmd, f.payload.length, f.checksumValid, f.rawHex));
-            if (f.cmd == Bvm02Protocol.CMD_VERIFY_PASSWORD && f.payload.length >= 1) {
+            if (f.cmd == Bvm02Protocol.CMD_SYNC_TIME) {
+                lastHandshakeNote += " 0x01=ACK";
+            } else if (f.cmd == Bvm02Protocol.CMD_VERIFY_PASSWORD && f.payload.length >= 1) {
                 boolean accepted = (f.payload[0] == 1);
+                lastHandshakeNote += accepted ? " 0x36=OK" : " 0x36=REJ";
                 DiagLogger.log("BVM02_AUTH", "PIN verification result: " + (accepted ? "ACCEPTED" : "REJECTED"));
                 listener.onPasswordResult(sensor, accepted);
             } else if (f.cmd == Bvm02Protocol.CMD_SET_PASSWORD && f.payload.length >= 1) {
@@ -1295,11 +1705,14 @@ public final class BleClient {
         int total = prev != null ? prev.historySamplesTotal : 0;
         long lastHistMs = prev != null ? prev.lastHistoryEpochMs : 0L;
         long lastHistSyncMs = prev != null ? prev.lastHistorySyncEpochMs : 0L;
-        writeHandoffLatest(sensor, total, 0, lastHistMs, lastHistSyncMs, source);
+        long earliestMs = prev != null ? prev.earliestHistoryEpochMs : 0L;
+        long backfillAtMs = prev != null ? prev.backfillAtMs : 0L;
+        writeHandoffLatest(sensor, total, 0, lastHistMs, lastHistSyncMs, earliestMs, backfillAtMs, source);
     }
 
     private void writeHandoffLatest(SensorConfig sensor, int totalHist, int addedHist,
-                                    long lastHistMs, long lastHistSyncMs, String source) {
+                                    long lastHistMs, long lastHistSyncMs,
+                                    long earliestHistMs, long backfillAtMs, String source) {
         if (sensor == null) return;
         Bvm02Protocol.RealtimeReading r = lastReading;
         boolean is24V = sensor.resolveIs24V(r != null && r.hardwareIs24V);
@@ -1324,6 +1737,8 @@ public final class BleClient {
                 syncedAt,
                 lastHistMs,
                 lastHistSyncMs,
+                earliestHistMs,
+                backfillAtMs,
                 totalHist,
                 addedHist,
                 source

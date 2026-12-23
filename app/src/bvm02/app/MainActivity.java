@@ -95,7 +95,12 @@ public class MainActivity extends Activity implements BleClient.Listener, DiagLo
     private TextView tvStatUpdated;
     private TextView tvChartSubtitle;
     private Button btnSyncHistory;
+    private Button btnSyncAllHistory;
     private Button btnClearGraph;
+    private View layoutSyncProgress;
+    private TextView tvSyncStatus;
+    private TextView tvSyncPercent;
+    private ProgressBar pbSyncProgress;
     private VoltageSparklineView viewSparkline;
 
     // BLE Scanner views
@@ -331,7 +336,12 @@ public class MainActivity extends Activity implements BleClient.Listener, DiagLo
         tvStatUpdated = (TextView) findViewById(R.id.tv_stat_updated);
         tvChartSubtitle = (TextView) findViewById(R.id.tv_chart_subtitle);
         btnSyncHistory = (Button) findViewById(R.id.btn_sync_history);
+        btnSyncAllHistory = (Button) findViewById(R.id.btn_sync_all_history);
         btnClearGraph = (Button) findViewById(R.id.btn_clear_graph);
+        layoutSyncProgress = findViewById(R.id.layout_sync_progress);
+        tvSyncStatus = (TextView) findViewById(R.id.tv_sync_status);
+        tvSyncPercent = (TextView) findViewById(R.id.tv_sync_percent);
+        pbSyncProgress = (ProgressBar) findViewById(R.id.pb_sync_progress);
         viewSparkline = (VoltageSparklineView) findViewById(R.id.view_sparkline);
 
         // Scanner
@@ -471,19 +481,40 @@ public class MainActivity extends Activity implements BleClient.Listener, DiagLo
             btnSyncHistory.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
+                    if (bleClient.isHistorySyncInProgress()) {
+                        if (!bleClient.isFullHistorySyncActive()) {
+                            bleClient.cancelHistorySync();
+                        }
+                        return;
+                    }
                     if (bleClient.getConnectionState() != BleClient.ConnState.STREAMING) {
                         Toast.makeText(MainActivity.this,
                                 "Connect to a BVM02 sensor first to pull 24/7 history",
                                 Toast.LENGTH_SHORT).show();
                         return;
                     }
+                    bleClient.requestHistorySync();
+                }
+            });
+        }
+
+        if (btnSyncAllHistory != null) {
+            btnSyncAllHistory.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
                     if (bleClient.isHistorySyncInProgress()) {
+                        if (bleClient.isFullHistorySyncActive()) {
+                            bleClient.cancelHistorySync();
+                        }
+                        return;
+                    }
+                    if (bleClient.getConnectionState() != BleClient.ConnState.STREAMING) {
                         Toast.makeText(MainActivity.this,
-                                "24/7 history sync is already in progress",
+                                "Connect to a BVM02 sensor first to download all history",
                                 Toast.LENGTH_SHORT).show();
                         return;
                     }
-                    bleClient.requestHistorySync();
+                    bleClient.requestFullHistorySync();
                 }
             });
         }
@@ -653,6 +684,10 @@ public class MainActivity extends Activity implements BleClient.Listener, DiagLo
         } else if (!cfg.advertisedName.isEmpty() && !cfg.advertisedName.equals(cfg.getDisplayName())) {
             meta.append("  |  BLE: ").append(cfg.advertisedName);
         }
+        if (bleClient != null && bleClient.getConnectionState() != BleClient.ConnState.DISCONNECTED
+                && bleClient.getNegotiatedMtu() > 23) {
+            meta.append("  |  MTU ").append(bleClient.getNegotiatedMtu());
+        }
         if (pinAuthStatus == 1) {
             meta.append("  |  PIN OK");
         } else if (pinAuthStatus == -1) {
@@ -677,11 +712,39 @@ public class MainActivity extends Activity implements BleClient.Listener, DiagLo
             btnToggleConn.setText("Scan BLE");
             btnToggleConn.setBackgroundColor(colorRes(R.color.accent_blue));
         }
+        updateHistorySyncButtons();
+    }
+
+    private void updateHistorySyncButtons() {
+        BleClient.ConnState st = bleClient.getConnectionState();
+        boolean streaming = (st == BleClient.ConnState.STREAMING);
+        boolean syncing = bleClient.isHistorySyncInProgress();
+        boolean fullActive = bleClient.isFullHistorySyncActive();
+
         if (btnSyncHistory != null) {
-            boolean canSync = (st == BleClient.ConnState.STREAMING) && !bleClient.isHistorySyncInProgress();
-            btnSyncHistory.setEnabled(canSync);
-            if (!bleClient.isHistorySyncInProgress()) {
+            if (syncing && !fullActive) {
+                btnSyncHistory.setEnabled(true);
+                btnSyncHistory.setText("Stop Sync");
+                btnSyncHistory.setBackgroundColor(colorRes(R.color.accent_red));
+                btnSyncHistory.setTextColor(0xFFFFFFFF);
+            } else {
+                btnSyncHistory.setEnabled(streaming && !syncing);
                 btnSyncHistory.setText("Sync 24/7");
+                btnSyncHistory.setBackgroundColor(0xFF1F3B57);
+                btnSyncHistory.setTextColor(colorRes(streaming && !syncing ? R.color.accent_cyan : R.color.text_muted));
+            }
+        }
+        if (btnSyncAllHistory != null) {
+            if (syncing && fullActive) {
+                btnSyncAllHistory.setEnabled(true);
+                btnSyncAllHistory.setText("Stop Sync");
+                btnSyncAllHistory.setBackgroundColor(colorRes(R.color.accent_red));
+                btnSyncAllHistory.setTextColor(0xFFFFFFFF);
+            } else {
+                btnSyncAllHistory.setEnabled(streaming && !syncing);
+                btnSyncAllHistory.setText("Sync All");
+                btnSyncAllHistory.setBackgroundColor(0xFF1F3B2C);
+                btnSyncAllHistory.setTextColor(colorRes(streaming && !syncing ? R.color.accent_green : R.color.text_muted));
             }
         }
     }
@@ -1014,27 +1077,86 @@ public class MainActivity extends Activity implements BleClient.Listener, DiagLo
     }
 
     @Override
-    public void onHistorySyncProgress(SensorConfig sensor, boolean inProgress,
-                                      int addedSamples, int totalSamples, String summary) {
-        if (isFinishing()) return;
-        if (btnSyncHistory != null) {
-            if (inProgress) {
-                btnSyncHistory.setEnabled(false);
-                btnSyncHistory.setText("Syncing...");
+    public void onHistorySyncProgress(SensorConfig sensor, BleClient.HistorySyncStatus status) {
+        if (isFinishing() || status == null) return;
+        updateHistorySyncButtons();
+
+        if (layoutSyncProgress != null) {
+            layoutSyncProgress.setVisibility(View.VISIBLE);
+        }
+        if (status.inProgress) {
+            String mode = status.fullMode ? "Sync All" : "Sync 24/7";
+            StringBuilder line = new StringBuilder(112);
+            line.append(mode).append(" (MTU ").append(status.negotiatedMtu);
+            if (!status.protocolLabel.isEmpty()) {
+                line.append(" · ").append(status.protocolLabel);
+            }
+            line.append("): ");
+            if (status.pagesDone <= 0) {
+                line.append(status.summary.isEmpty() ? "Starting..." : status.summary);
+                if (pbSyncProgress != null) {
+                    pbSyncProgress.setIndeterminate(true);
+                }
+                if (tvSyncPercent != null) {
+                    tvSyncPercent.setText("...");
+                }
             } else {
-                boolean canSync = (bleClient.getConnectionState() == BleClient.ConnState.STREAMING);
-                btnSyncHistory.setEnabled(canSync);
-                btnSyncHistory.setText("Sync 24/7");
+                int target = Math.max(status.pagesDone, Math.max(1, status.pagesTarget));
+                int pct = Math.min(100, (int) Math.round((status.pagesDone * 100.0) / target));
+                line.append(status.pagesDone).append('/').append(target).append("h · ")
+                        .append(String.format(Locale.US, "%,d", status.samplesFound)).append(" pts");
+                if (status.oldestEpochMs > 0L) {
+                    line.append(" · back to ").append(formatLocalShortTime(status.oldestEpochMs));
+                }
+                if (pbSyncProgress != null) {
+                    pbSyncProgress.setIndeterminate(false);
+                    pbSyncProgress.setMax(target);
+                    pbSyncProgress.setProgress(status.pagesDone);
+                }
+                if (tvSyncPercent != null) {
+                    tvSyncPercent.setText(pct + "%");
+                }
+            }
+            if (tvSyncStatus != null) {
+                tvSyncStatus.setText(line.toString());
+                tvSyncStatus.setTextColor(colorRes(status.fullMode ? R.color.accent_green : R.color.accent_cyan));
+            }
+        } else {
+            if (pbSyncProgress != null) {
+                pbSyncProgress.setIndeterminate(false);
+                pbSyncProgress.setMax(100);
+                if (status.pagesDone > 0) {
+                    int finalPct = status.cancelled && status.pagesTarget > 0
+                            ? Math.min(100, (int) Math.round((status.pagesDone * 100.0) / Math.max(1, status.pagesTarget)))
+                            : 100;
+                    pbSyncProgress.setProgress(finalPct);
+                } else {
+                    pbSyncProgress.setProgress(0);
+                }
+            }
+            String finalText = status.summary;
+            if (status.oldestEpochMs > 0L && finalText != null && !finalText.contains("back to")) {
+                finalText = finalText + " · back to " + formatLocalShortTime(status.oldestEpochMs);
+            }
+            if (tvSyncStatus != null && finalText != null && !finalText.isEmpty()) {
+                tvSyncStatus.setText(finalText);
+                int col = status.cancelled
+                        ? R.color.accent_gold
+                        : (status.totalSamples > 0 ? R.color.accent_green : R.color.accent_gold);
+                tvSyncStatus.setTextColor(colorRes(col));
+            }
+            if (tvSyncPercent != null) {
+                tvSyncPercent.setText(status.cancelled ? "SAVED" : (status.pagesDone > 0 ? "DONE" : ""));
+            }
+            if (status.summary != null && !status.summary.isEmpty()) {
+                Toast.makeText(this, status.summary, Toast.LENGTH_LONG).show();
             }
         }
-        if (summary != null && !summary.isEmpty()) {
-            if (tvChartSubtitle != null) {
-                tvChartSubtitle.setText(summary);
-            }
-            if (!inProgress) {
-                Toast.makeText(this, summary, Toast.LENGTH_LONG).show();
-            }
-        }
+    }
+
+    private static String formatLocalShortTime(long epochMs) {
+        if (epochMs <= 0L) return "";
+        return new SimpleDateFormat("MMM d HH:mm", Locale.US).format(new Date(epochMs));
     }
 
     // ================= DiagLogger.LogListener =================

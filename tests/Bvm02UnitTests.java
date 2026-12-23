@@ -679,19 +679,19 @@ public final class Bvm02UnitTests {
         assertEqualsLong("v1 sample2 +8m offset",
                 v1Page.samples.get(0).epochMs + 480_000L, v1Page.samples.get(2).epochMs);
 
-        // 3. Cmd 0x02 compact 1-byte decivolt fallback + future sample filter (today hour 14, now=14:30)
+        // 3. Cmd 0x02 compact 1-byte vendor ((b ^ 0x01) & 0xFF) * 9 fallback + future sample filter
         byte[] compactPayload = new byte[32];
         compactPayload[0] = 0;  // today
         compactPayload[1] = 14; // 14:00 UTC
-        compactPayload[2 + 0] = (byte) 125; // 14:00 -> 12.50V (valid)
-        compactPayload[2 + 10] = (byte) 144; // 14:20 -> 14.40V (valid, charging)
-        compactPayload[2 + 25] = (byte) 126; // 14:50 -> future (> 14:40), must be filtered out
+        compactPayload[2 + 0] = (byte) (140 ^ 0x01);  // 14:00 -> 140 * 9 = 1260 cV (12.60V)
+        compactPayload[2 + 10] = (byte) (160 ^ 0x01); // 14:20 -> 160 * 9 = 1440 cV (14.40V, charging)
+        compactPayload[2 + 25] = (byte) (140 ^ 0x01); // 14:50 -> future (> 14:40), must be filtered out
         Bvm02Protocol.DecodedFrame compactFrame = Bvm02Protocol.decodeCompleteFrame(
                 Bvm02Protocol.buildFrame(Bvm02Protocol.CMD_GET_HISTORY_V1, compactPayload));
         Bvm02Protocol.HistoryPage compactPage = Bvm02Protocol.parseHistoryV1Response(
                 compactFrame, 0, 14, nowMs, utc, false);
         assertEquals("compact v1 valid count (future filtered)", 2, compactPage.samples.size());
-        assertEquals("compact sample0 12.50V", 1250, compactPage.samples.get(0).centivolts);
+        assertEquals("compact sample0 12.60V", 1260, compactPage.samples.get(0).centivolts);
         assertEquals("compact sample1 14.40V", 1440, compactPage.samples.get(1).centivolts);
         assertTrue("compact sample1 charging", compactPage.samples.get(1).engineRunning);
 
@@ -708,33 +708,84 @@ public final class Bvm02UnitTests {
         assertEquals("cold sync capped at 48 pages", 48, capSlots.size());
         assertEquals("capped sync ends at today hour 14", 14, capSlots.get(47).hour);
 
-        // 5. Cmd 0x30 (History v2, FW >= 2.0) TX builder & RX parser with 0xFFFF sentinel
+        // 5. Cmd 0x30 (MTU History v2) TX builder & 124-byte 60x1-min RX parser across all 4 gtm modes
         byte[] reqV2 = Bvm02Protocol.buildGetHistoryV2Cmd(0x0105);
         Bvm02Protocol.DecodedFrame reqV2Dec = Bvm02Protocol.decodeCompleteFrame(reqV2);
         assertTrue("v2 request CRC ok", reqV2Dec != null && reqV2Dec.checksumValid);
         assertEquals("v2 request idx hi", 0x01, reqV2Dec.payload[0] & 0xFF);
         assertEquals("v2 request idx lo", 0x05, reqV2Dec.payload[1] & 0xFF);
 
-        long baseSec = (nowMs / 1000L) - 3600L;
-        byte[] v2Payload = new byte[4 + 8];
-        v2Payload[0] = (byte) ((baseSec >>> 24) & 0xFF);
-        v2Payload[1] = (byte) ((baseSec >>> 16) & 0xFF);
-        v2Payload[2] = (byte) ((baseSec >>> 8) & 0xFF);
-        v2Payload[3] = (byte) (baseSec & 0xFF);
-        v2Payload[4] = 0x04; v2Payload[5] = (byte) 0xD8; // 12.40V
-        v2Payload[6] = (byte) 0x85; v2Payload[7] = (byte) 0x9B; // 14.35V + eng bit
-        v2Payload[8] = (byte) 0xFF; v2Payload[9] = (byte) 0xFF; // end sentinel
-        v2Payload[10] = 0x05; v2Payload[11] = 0x00;
+        // 5a. 124-byte vendor MTU frame with Unix epoch hours gtm + 60 x 1-minute samples + 0xFFFF blank slots
+        long expectedHourMs = ((nowMs / 3_600_000L) - 1L) * 3_600_000L; // previous full UTC hour
+        long unixHour = expectedHourMs / 3_600_000L;
+        byte[] v2Mtu = new byte[124];
+        v2Mtu[0] = (byte) ((unixHour >>> 24) & 0xFF);
+        v2Mtu[1] = (byte) ((unixHour >>> 16) & 0xFF);
+        v2Mtu[2] = (byte) ((unixHour >>> 8) & 0xFF);
+        v2Mtu[3] = (byte) (unixHour & 0xFF);
+        // minute 0: 12.40V (1240 = 0x04D8)
+        v2Mtu[4] = 0x04; v2Mtu[5] = (byte) 0xD8;
+        // minute 1: 14.35V + engine bit 15 (0x8000 | 1435 = 0x859B)
+        v2Mtu[6] = (byte) 0x85; v2Mtu[7] = (byte) 0x9B;
+        // minute 2: 0xFFFF (unwritten flash slot — must skip cleanly, NOT terminate!)
+        v2Mtu[8] = (byte) 0xFF; v2Mtu[9] = (byte) 0xFF;
+        // minute 59: 12.62V (1262 = 0x04EE)
+        v2Mtu[4 + 59 * 2] = 0x04; v2Mtu[4 + 59 * 2 + 1] = (byte) 0xEE;
 
-        Bvm02Protocol.DecodedFrame v2Frame = Bvm02Protocol.decodeCompleteFrame(
-                Bvm02Protocol.buildFrame(Bvm02Protocol.CMD_GET_HISTORY_V2, v2Payload));
-        Bvm02Protocol.HistoryPage v2Page = Bvm02Protocol.parseHistoryV2Response(v2Frame, 5, nowMs, false);
-        assertEquals("v2 parsed count before sentinel", 2, v2Page.samples.size());
-        assertTrue("v2 endOfHistory true on 0xFFFF", v2Page.endOfHistory);
-        assertEquals("v2 nextRecordIndex", 6, v2Page.nextRecordIndex);
-        assertEquals("v2 sample0 cv", 1240, v2Page.samples.get(0).centivolts);
-        assertEquals("v2 sample1 cv", 1435, v2Page.samples.get(1).centivolts);
-        assertTrue("v2 sample1 eng", v2Page.samples.get(1).engineRunning);
+        Bvm02Protocol.DecodedFrame v2MtuFrame = Bvm02Protocol.decodeCompleteFrame(
+                Bvm02Protocol.buildFrame(Bvm02Protocol.CMD_GET_HISTORY_V2, v2Mtu));
+        Bvm02Protocol.HistoryPage v2MtuPage = Bvm02Protocol.parseHistoryV2Response(v2MtuFrame, 1, nowMs, false);
+        assertEquals("v2 MTU 124B sample count (skipping 0xFFFF & 0x0000)", 3, v2MtuPage.samples.size());
+        assertTrue("v2 MTU page with 0xFFFF slots is NOT endOfHistory", !v2MtuPage.endOfHistory);
+        assertEquals("v2 nextRecordIndex", 2, v2MtuPage.nextRecordIndex);
+        assertEqualsLong("v2 Unix-hour gtm resolved", expectedHourMs, v2MtuPage.pageStartEpochMs);
+        assertEquals("v2 sample0 cv", 1240, v2MtuPage.samples.get(0).centivolts);
+        assertEqualsLong("v2 sample1 +1m spacing", expectedHourMs + 60_000L, v2MtuPage.samples.get(1).epochMs);
+        assertEquals("v2 sample1 cv", 1435, v2MtuPage.samples.get(1).centivolts);
+        assertTrue("v2 sample1 engineRunning", v2MtuPage.samples.get(1).engineRunning);
+        assertEqualsLong("v2 sample59 +59m spacing", expectedHourMs + 59L * 60_000L, v2MtuPage.samples.get(2).epochMs);
+        assertEquals("v2 sample59 cv", 1262, v2MtuPage.samples.get(2).centivolts);
+
+        // 5b. Disjoint gtm encodings: 2000-epoch hours, Unix seconds, and relative hour counter with gap
+        long hoursSince2000 = (expectedHourMs - 946_684_800_000L) / 3_600_000L;
+        assertEqualsLong("gtm 2000-epoch hours",
+                expectedHourMs,
+                Bvm02Protocol.resolveHistoryV2BaseMs(hoursSince2000, 1, nowMs, -1L, 0L));
+        long baseSec = expectedHourMs / 1000L;
+        assertEqualsLong("gtm Unix epoch seconds",
+                expectedHourMs,
+                Bvm02Protocol.resolveHistoryV2BaseMs(baseSec, 1, nowMs, -1L, 0L));
+        long floorCurHour = (nowMs / 3_600_000L) * 3_600_000L;
+        assertEqualsLong("gtm relative counter idx=0",
+                floorCurHour,
+                Bvm02Protocol.resolveHistoryV2BaseMs(120L, 0, nowMs, -1L, 0L));
+        assertEqualsLong("gtm relative counter chained gap (-3h)",
+                floorCurHour - 3L * 3_600_000L,
+                Bvm02Protocol.resolveHistoryV2BaseMs(117L, 1, nowMs, 120L, floorCurHour));
+        assertEqualsLong("gtm corrupt header rejected",
+                -1L,
+                Bvm02Protocol.resolveHistoryV2BaseMs(0x80000000L, 0, nowMs, -1L, 0L));
+
+        // 5c. Empty current hour (all 0x0000) does NOT falsely set endOfHistory=true
+        byte[] emptyCurHour = new byte[124];
+        long curUnixHour = floorCurHour / 3_600_000L;
+        emptyCurHour[0] = (byte) ((curUnixHour >>> 24) & 0xFF);
+        emptyCurHour[1] = (byte) ((curUnixHour >>> 16) & 0xFF);
+        emptyCurHour[2] = (byte) ((curUnixHour >>> 8) & 0xFF);
+        emptyCurHour[3] = (byte) (curUnixHour & 0xFF);
+        Bvm02Protocol.HistoryPage emptyPage = Bvm02Protocol.parseHistoryV2Response(
+                Bvm02Protocol.decodeCompleteFrame(Bvm02Protocol.buildFrame(Bvm02Protocol.CMD_GET_HISTORY_V2, emptyCurHour)),
+                0, nowMs, false);
+        assertEquals("empty cur hour has 0 samples", 0, emptyPage.samples.size());
+        assertTrue("empty cur hour is NOT endOfHistory", !emptyPage.endOfHistory);
+
+        // 5d. Header 0xFFFFFFFF and 0xFFFFxxxx DO terminate history
+        byte[] endAllFf = new byte[124];
+        endAllFf[0] = (byte) 0xFF; endAllFf[1] = (byte) 0xFF; endAllFf[2] = (byte) 0xFF; endAllFf[3] = (byte) 0xFF;
+        Bvm02Protocol.HistoryPage endPage = Bvm02Protocol.parseHistoryV2Response(
+                Bvm02Protocol.decodeCompleteFrame(Bvm02Protocol.buildFrame(Bvm02Protocol.CMD_GET_HISTORY_V2, endAllFf)),
+                10, nowMs, false);
+        assertTrue("0xFFFFFFFF header sets endOfHistory=true", endPage.endOfHistory);
 
         // 6. 2-byte Cmd 0x02 variant, read-only Cmd 0x03 cranking builder, and 60-byte headerless v1 parser
         byte[] reqV1Short = Bvm02Protocol.buildGetHistoryV1Cmd2(0, 20);
@@ -762,6 +813,7 @@ public final class Bvm02UnitTests {
     private static void testBvm02HandoffStore() throws Exception {
         File tmpDir = Files.createTempDirectory("bvm02-handoff-test").toFile();
         try {
+            assertEquals("retention cap supports 31+ days @ 1-min", 45_000, Bvm02HandoffStore.MAX_HISTORY_SAMPLES);
             Bvm02HandoffStore store = new Bvm02HandoffStore(tmpDir);
 
             long baseMs = 1797940000_000L;
@@ -784,10 +836,14 @@ public final class Bvm02UnitTests {
             Bvm02HandoffStore.LatestSnapshot syncedSnap = new Bvm02HandoffStore.LatestSnapshot(
                     "AA:BB:CC:DD:EE:FF", "BVM02-BA71", 1.14f, 2,
                     1268, 99, "HEALTHY", true, 19, false,
-                    baseMs, baseMs + 5000L, baseMs + 120_000L, baseMs + 60_000L, 4, 1, "bg_drive_sync");
+                    baseMs, baseMs + 5000L, baseMs + 120_000L, baseMs + 60_000L,
+                    baseMs - 86_400_000L, baseMs + 7000L, 4, 1, "ui_sync_all");
             assertTrue("writeLatest synced ok", store.writeLatest(syncedSnap));
+            Bvm02HandoffStore.LatestSnapshot syncedBack = store.readLatest();
             assertEqualsLong("lastHistorySyncEpochMs persisted separately",
                     baseMs + 60_000L, store.getLastHistorySyncEpochMs());
+            assertEqualsLong("earliestHistoryEpochMs persisted", baseMs - 86_400_000L, syncedBack.earliestHistoryEpochMs);
+            assertEqualsLong("backfillAtMs persisted", baseMs + 7000L, syncedBack.backfillAtMs);
 
             assertTrue("appendSyncLog ok", store.appendSyncLog("=== SYNC 1 ===\nREAD fff2: 05 0F 00 00"));
             assertTrue("appendSyncLog 2 ok", store.appendSyncLog("=== SYNC 2 ===\nRX_RAW #1: 0F 04 01 01 00 02 FF FF"));
@@ -803,6 +859,8 @@ public final class Bvm02UnitTests {
             assertEquals("batch1 added 2 valid samples", 2, r1.addedCount);
             assertEquals("batch1 total 2", 2, r1.totalCount);
             assertEqualsLong("batch1 newest", baseMs + 120_000L, r1.newestEpochMs);
+            assertEqualsLong("batch1 earliest", baseMs, r1.earliestEpochMs);
+            assertTrue("batch1 initial write not backfill", !r1.backfilledOlder);
 
             List<Bvm02Protocol.HistorySample> batch2 = new ArrayList<Bvm02Protocol.HistorySample>();
             batch2.add(new Bvm02Protocol.HistorySample(baseMs + 15_000L, 1255, false, true, 21));
@@ -810,17 +868,28 @@ public final class Bvm02UnitTests {
             Bvm02HandoffStore.MergeResult r2 = store.mergeHistorySamples(batch2);
             assertEquals("batch2 added only 1 new minute bucket", 1, r2.addedCount);
             assertEquals("batch2 total 3", 3, r2.totalCount);
+            assertTrue("batch2 newer sample not backfill", !r2.backfilledOlder);
+
+            // Now merge an older historical flash sample -> backfilledOlder MUST become true!
+            List<Bvm02Protocol.HistorySample> backfillBatch = new ArrayList<Bvm02Protocol.HistorySample>();
+            backfillBatch.add(new Bvm02Protocol.HistorySample(baseMs - 3_600_000L, 1248, false));
+            Bvm02HandoffStore.MergeResult r3 = store.mergeHistorySamples(backfillBatch);
+            assertEquals("backfill added 1 older sample", 1, r3.addedCount);
+            assertEquals("backfill total 4", 4, r3.totalCount);
+            assertEqualsLong("backfill updated earliest", baseMs - 3_600_000L, r3.earliestEpochMs);
+            assertTrue("backfill flagged backfilledOlder=true", r3.backfilledOlder);
 
             List<Bvm02Protocol.HistorySample> all = store.readHistoryAfter(0L, 100);
-            assertEquals("readHistoryAfter all count", 3, all.size());
-            assertTrue("sample0 temp enriched on disk", all.get(0).hasTemp && all.get(0).tempCelsius == 21);
-            assertEquals("sample1 cv", 1442, all.get(1).centivolts);
-            assertTrue("sample1 engineRunning", all.get(1).engineRunning);
-            assertEquals("sample2 tempC", 22, all.get(2).tempCelsius);
+            assertEquals("readHistoryAfter all count", 4, all.size());
+            assertEquals("oldest backfilled sample sorted first", 1248, all.get(0).centivolts);
+            assertTrue("sample1 temp enriched on disk", all.get(1).hasTemp && all.get(1).tempCelsius == 21);
+            assertEquals("sample2 cv", 1442, all.get(2).centivolts);
+            assertTrue("sample2 engineRunning", all.get(2).engineRunning);
+            assertEquals("sample3 tempC", 22, all.get(3).tempCelsius);
 
             List<Bvm02Protocol.HistorySample> afterFirst = store.readHistoryAfter(baseMs + 30_000L, 1);
             assertEquals("readHistoryAfter limit=1", 1, afterFirst.size());
-            assertEquals("afterFirst[0] is sample1", 1442, afterFirst.get(0).centivolts);
+            assertEquals("afterFirst[0] is sample2", 1442, afterFirst.get(0).centivolts);
         } finally {
             File[] files = tmpDir.listFiles();
             if (files != null) {

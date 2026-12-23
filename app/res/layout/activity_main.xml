@@ -45,7 +45,7 @@
                 android:id="@+id/tv_app_version"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="v0.4.1"
+                android:text="v0.4.2"
                 android:textColor="@color/text_secondary"
                 android:textSize="11sp" />
         </LinearLayout>
@@ -555,8 +555,8 @@
                             android:layout_width="wrap_content"
                             android:layout_height="32dp"
                             android:layout_marginRight="6dp"
-                            android:paddingLeft="12dp"
-                            android:paddingRight="12dp"
+                            android:paddingLeft="11dp"
+                            android:paddingRight="11dp"
                             android:background="#1f3b57"
                             android:text="Sync 24/7"
                             android:textColor="@color/accent_cyan"
@@ -564,15 +564,81 @@
                             android:textSize="12sp" />
 
                         <Button
+                            android:id="@+id/btn_sync_all_history"
+                            android:layout_width="wrap_content"
+                            android:layout_height="32dp"
+                            android:layout_marginRight="6dp"
+                            android:paddingLeft="11dp"
+                            android:paddingRight="11dp"
+                            android:background="#1f3b2c"
+                            android:text="Sync All"
+                            android:textColor="@color/accent_green"
+                            android:textStyle="bold"
+                            android:textSize="12sp" />
+
+                        <Button
                             android:id="@+id/btn_clear_graph"
                             android:layout_width="wrap_content"
                             android:layout_height="32dp"
-                            android:paddingLeft="12dp"
-                            android:paddingRight="12dp"
+                            android:paddingLeft="11dp"
+                            android:paddingRight="11dp"
                             android:background="@color/bg_button"
                             android:text="Clear Trace"
                             android:textColor="@color/text_secondary"
                             android:textSize="12sp" />
+                    </LinearLayout>
+
+                    <!-- Manual History Sync Progress & Status Indicator -->
+                    <LinearLayout
+                        android:id="@+id/layout_sync_progress"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:background="#141a24"
+                        android:paddingLeft="10dp"
+                        android:paddingRight="10dp"
+                        android:paddingTop="6dp"
+                        android:paddingBottom="6dp"
+                        android:layout_marginBottom="8dp"
+                        android:visibility="gone">
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="horizontal"
+                            android:gravity="center_vertical">
+
+                            <TextView
+                                android:id="@+id/tv_sync_status"
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:text="Ready"
+                                android:textColor="@color/accent_cyan"
+                                android:textSize="12sp"
+                                android:textStyle="bold"
+                                android:singleLine="true"
+                                android:ellipsize="end" />
+
+                            <TextView
+                                android:id="@+id/tv_sync_percent"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:layout_marginLeft="10dp"
+                                android:text=""
+                                android:textColor="@color/text_secondary"
+                                android:textSize="11sp"
+                                android:typeface="monospace" />
+                        </LinearLayout>
+
+                        <ProgressBar
+                            android:id="@+id/pb_sync_progress"
+                            style="?android:attr/progressBarStyleHorizontal"
+                            android:layout_width="match_parent"
+                            android:layout_height="8dp"
+                            android:layout_marginTop="4dp"
+                            android:max="100"
+                            android:progress="0" />
                     </LinearLayout>
 
                     <bvm02.app.VoltageSparklineView

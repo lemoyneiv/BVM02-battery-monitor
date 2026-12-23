@@ -28,8 +28,8 @@ public final class Bvm02HandoffStore {
 
     public static final String SCHEMA_VERSION = "bvm02-handoff-v1";
     public static final String DEFAULT_HANDOFF_DIR = "/data/data/bvm02.app/files/handoff";
-    public static final int MAX_HISTORY_SAMPLES = 10080; // 14 days @ 2-minute resolution
-    public static final int COMPACT_THRESHOLD = 11500;
+    public static final int MAX_HISTORY_SAMPLES = 45_000; // 31+ days @ 1-minute resolution
+    public static final int COMPACT_THRESHOLD = 48_000;
     public static final long MIN_VALID_EPOCH_MS = 1_577_836_800_000L; // 2020-01-01T00:00:00Z
 
     private static final Charset UTF8 = Charset.forName("UTF-8");
@@ -57,6 +57,8 @@ public final class Bvm02HandoffStore {
         public final long syncedAtMs;
         public final long lastHistoryEpochMs;
         public final long lastHistorySyncEpochMs;
+        public final long earliestHistoryEpochMs;
+        public final long backfillAtMs;
         public final int historySamplesTotal;
         public final int lastSyncAdded;
         public final String source;
@@ -80,7 +82,7 @@ public final class Bvm02HandoffStore {
                 String source) {
             this(mac, name, fwVersion, hwVersion, centivolts, socPercent, status,
                     hasTemp, tempCelsius, is24V, readingAtMs, syncedAtMs,
-                    lastHistoryEpochMs, 0L, historySamplesTotal, lastSyncAdded, source);
+                    lastHistoryEpochMs, 0L, 0L, 0L, historySamplesTotal, lastSyncAdded, source);
         }
 
         public LatestSnapshot(
@@ -101,6 +103,31 @@ public final class Bvm02HandoffStore {
                 int historySamplesTotal,
                 int lastSyncAdded,
                 String source) {
+            this(mac, name, fwVersion, hwVersion, centivolts, socPercent, status,
+                    hasTemp, tempCelsius, is24V, readingAtMs, syncedAtMs,
+                    lastHistoryEpochMs, lastHistorySyncEpochMs, 0L, 0L, historySamplesTotal, lastSyncAdded, source);
+        }
+
+        public LatestSnapshot(
+                String mac,
+                String name,
+                float fwVersion,
+                int hwVersion,
+                int centivolts,
+                int socPercent,
+                String status,
+                boolean hasTemp,
+                int tempCelsius,
+                boolean is24V,
+                long readingAtMs,
+                long syncedAtMs,
+                long lastHistoryEpochMs,
+                long lastHistorySyncEpochMs,
+                long earliestHistoryEpochMs,
+                long backfillAtMs,
+                int historySamplesTotal,
+                int lastSyncAdded,
+                String source) {
             this.mac = mac != null ? mac : "";
             this.name = name != null ? name : "";
             this.fwVersion = fwVersion;
@@ -115,6 +142,8 @@ public final class Bvm02HandoffStore {
             this.syncedAtMs = syncedAtMs;
             this.lastHistoryEpochMs = lastHistoryEpochMs;
             this.lastHistorySyncEpochMs = lastHistorySyncEpochMs;
+            this.earliestHistoryEpochMs = earliestHistoryEpochMs;
+            this.backfillAtMs = backfillAtMs;
             this.historySamplesTotal = historySamplesTotal;
             this.lastSyncAdded = lastSyncAdded;
             this.source = source != null ? source : "";
@@ -125,11 +154,20 @@ public final class Bvm02HandoffStore {
         public final int addedCount;
         public final int totalCount;
         public final long newestEpochMs;
+        public final long earliestEpochMs;
+        public final boolean backfilledOlder;
 
         public MergeResult(int addedCount, int totalCount, long newestEpochMs) {
+            this(addedCount, totalCount, newestEpochMs, 0L, false);
+        }
+
+        public MergeResult(int addedCount, int totalCount, long newestEpochMs,
+                           long earliestEpochMs, boolean backfilledOlder) {
             this.addedCount = addedCount;
             this.totalCount = totalCount;
             this.newestEpochMs = newestEpochMs;
+            this.earliestEpochMs = earliestEpochMs;
+            this.backfilledOlder = backfilledOlder;
         }
     }
 
@@ -197,6 +235,8 @@ public final class Bvm02HandoffStore {
                         optLong(m, "synced_at_ms", 0L),
                         optLong(m, "last_history_epoch_ms", 0L),
                         optLong(m, "last_history_sync_ms", 0L),
+                        optLong(m, "earliest_history_ms", 0L),
+                        optLong(m, "backfill_at_ms", 0L),
                         optInt(m, "history_samples_total", 0),
                         optInt(m, "last_sync_added", 0),
                         optString(m, "source", "")
@@ -214,7 +254,7 @@ public final class Bvm02HandoffStore {
 
     /**
      * Returns the watermark of the last completed flash-history sync ({@code Cmd 0x02}/{@code 0x30}),
-     * strictly separate from live {@code 0xFFF2} reads so a live sample can never suppress 7-day
+     * strictly separate from live {@code 0xFFF2} reads so a live sample can never suppress
      * historical backfill.
      */
     public long getLastHistorySyncEpochMs() {
@@ -223,9 +263,10 @@ public final class Bvm02HandoffStore {
     }
 
     /**
-     * Merges a batch of newly downloaded 2-minute history samples into {@code history.ndjson}
+     * Merges a batch of newly downloaded history samples into {@code history.ndjson}
      * (deduplicated by minute bucket, bounded to {@link #MAX_HISTORY_SAMPLES}) and returns
-     * counts + newest timestamp.
+     * counts, newest/earliest timestamps, and whether historical samples older than prior data
+     * were backfilled.
      */
     public MergeResult mergeHistorySamples(List<Bvm02Protocol.HistorySample> incoming) {
         synchronized (IO_LOCK) {
@@ -233,16 +274,22 @@ public final class Bvm02HandoffStore {
                 LatestSnapshot snap = readLatest();
                 int total = snap != null ? snap.historySamplesTotal : countExistingLines();
                 long newest = snap != null ? snap.lastHistoryEpochMs : 0L;
-                return new MergeResult(0, total, newest);
+                long earliest = snap != null ? snap.earliestHistoryEpochMs : 0L;
+                return new MergeResult(0, total, newest, earliest, false);
             }
             ensureDirWorldTraversable();
 
             Map<Long, Bvm02Protocol.HistorySample> existing = readAllHistoryMap();
             int added = 0;
-            long newest = 0L;
+            long prevNewest = 0L;
+            long prevEarliest = 0L;
             for (Bvm02Protocol.HistorySample s : existing.values()) {
-                if (s.epochMs > newest) newest = s.epochMs;
+                if (s.epochMs > prevNewest) prevNewest = s.epochMs;
+                if (prevEarliest == 0L || s.epochMs < prevEarliest) prevEarliest = s.epochMs;
             }
+            long newest = prevNewest;
+            long earliest = prevEarliest;
+            boolean backfilledOlder = false;
 
             List<Bvm02Protocol.HistorySample> toAppend = new ArrayList<Bvm02Protocol.HistorySample>();
             for (int i = 0; i < incoming.size(); i++) {
@@ -259,6 +306,10 @@ public final class Bvm02HandoffStore {
                     toAppend.add(s);
                     added++;
                     if (s.epochMs > newest) newest = s.epochMs;
+                    if (earliest == 0L || s.epochMs < earliest) earliest = s.epochMs;
+                    if (prevNewest > 0L && s.epochMs < prevNewest) {
+                        backfilledOlder = true;
+                    }
                 } else if (!prev.hasTemp && s.hasTemp) {
                     existing.put(Long.valueOf(minuteKey), s);
                     toAppend.add(s);
@@ -266,7 +317,7 @@ public final class Bvm02HandoffStore {
             }
 
             if (existing.size() > COMPACT_THRESHOLD) {
-                writeCompactedHistory(existing);
+                earliest = writeCompactedHistory(existing);
             } else if (!toAppend.isEmpty()) {
                 Collections.sort(toAppend, new Comparator<Bvm02Protocol.HistorySample>() {
                     @Override
@@ -278,7 +329,7 @@ public final class Bvm02HandoffStore {
             }
 
             int total = Math.min(existing.size(), MAX_HISTORY_SAMPLES);
-            return new MergeResult(added, total, newest);
+            return new MergeResult(added, total, newest, earliest, backfilledOlder);
         }
     }
 
@@ -288,7 +339,7 @@ public final class Bvm02HandoffStore {
         synchronized (IO_LOCK) {
             try {
                 ensureDirWorldTraversable();
-                StringBuilder sb = new StringBuilder(384);
+                StringBuilder sb = new StringBuilder(448);
                 sb.append('{');
                 appendJsonStr(sb, "schema", SCHEMA_VERSION, true);
                 appendJsonStr(sb, "app_version", Bvm02Protocol.APP_VERSION, false);
@@ -320,6 +371,12 @@ public final class Bvm02HandoffStore {
                 }
                 if (snap.lastHistorySyncEpochMs > 0L) {
                     appendJsonNum(sb, "last_history_sync_ms", Long.toString(snap.lastHistorySyncEpochMs));
+                }
+                if (snap.earliestHistoryEpochMs > 0L) {
+                    appendJsonNum(sb, "earliest_history_ms", Long.toString(snap.earliestHistoryEpochMs));
+                }
+                if (snap.backfillAtMs > 0L) {
+                    appendJsonNum(sb, "backfill_at_ms", Long.toString(snap.backfillAtMs));
                 }
                 appendJsonNum(sb, "history_samples_total", Integer.toString(snap.historySamplesTotal));
                 appendJsonNum(sb, "last_sync_added", Integer.toString(snap.lastSyncAdded));
@@ -452,7 +509,7 @@ public final class Bvm02HandoffStore {
         }
     }
 
-    private void writeCompactedHistory(Map<Long, Bvm02Protocol.HistorySample> all) {
+    private long writeCompactedHistory(Map<Long, Bvm02Protocol.HistorySample> all) {
         List<Bvm02Protocol.HistorySample> sorted = new ArrayList<Bvm02Protocol.HistorySample>(all.values());
         Collections.sort(sorted, new Comparator<Bvm02Protocol.HistorySample>() {
             @Override
@@ -470,6 +527,7 @@ public final class Bvm02HandoffStore {
         try {
             writeAtomicUtf8(historyFile, sb.toString());
         } catch (Throwable ignored) {}
+        return sorted.isEmpty() ? 0L : sorted.get(0).epochMs;
     }
 
     static String formatSampleLine(Bvm02Protocol.HistorySample s) {

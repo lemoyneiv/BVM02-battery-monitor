@@ -1,11 +1,11 @@
 {
   "id": "bvm02-gen5w",
   "name": "BVM02 Battery Monitor",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "hmgapi": ">=2.0.0",
   "authors": ["lemoyneiv"],
   "license": "AGPL-3.0",
-  "description": "Connect to LNEX BVM02 12V/24V Bluetooth LE battery monitors via HMG-API's native BLE central (@hmgapi-ble). Live voltage, SoC, temperature, automatic drive-start 24/7 flash history sync (Cmd 0x02/0x30) for Home Assistant, up to 4 saved sensors, and USB diagnostics.",
+  "description": "Connect to LNEX BVM02 12V/24V Bluetooth LE battery monitors via HMG-API's native BLE central (@hmgapi-ble). Live voltage, SoC, temperature, MTU-200 1-minute 24/7 flash history sync (Cmd 0x30/0x02) for Home Assistant, up to 4 saved sensors, and USB diagnostics.",
   "live": true,
   "ble": {
     "central": true

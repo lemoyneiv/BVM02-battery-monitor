@@ -18,7 +18,7 @@ import java.util.UUID;
  */
 public final class Bvm02Protocol {
 
-    public static final String APP_VERSION = "0.4.1";
+    public static final String APP_VERSION = "0.4.2";
 
     private static final Charset UTF8 = Charset.forName("UTF-8");
 
@@ -39,6 +39,7 @@ public final class Bvm02Protocol {
     public static final UUID UUID_CCCD          = UUID.fromString(UUID_CCCD_STR);
 
     public static final int BLE_ATT_DEFAULT_PAYLOAD = 20;
+    public static final int BVM02_REQUESTED_MTU     = 200;
 
     // Frame markers
     public static final byte FRAME_HEADER = 0x0F;
@@ -59,9 +60,14 @@ public final class Bvm02Protocol {
     public static final int CMD_SET_PASSWORD     = 0x35;
     public static final int CMD_VERIFY_PASSWORD  = 0x36;
 
-    public static final long HISTORY_SAMPLE_INTERVAL_MS = 2L * 60L * 1000L;
-    public static final int MIN_PLAUSIBLE_CENTIVOLTS = 500;
-    public static final int MAX_PLAUSIBLE_CENTIVOLTS = 3600;
+    public static final long HISTORY_V1_SAMPLE_INTERVAL_MS = 2L * 60L * 1000L;
+    public static final long HISTORY_SAMPLE_INTERVAL_MS    = HISTORY_V1_SAMPLE_INTERVAL_MS;
+    public static final long HISTORY_V2_SAMPLE_INTERVAL_MS = 60L * 1000L;
+    public static final int MAX_HISTORY_HOURS_INCREMENTAL  = 168;   // 7 days
+    public static final int MAX_HISTORY_HOURS_VENDOR_FULL  = 720;   // 30 days (vendor cap)
+    public static final int MAX_HISTORY_HOURS_FULL         = 1000;  // ~41.6 days safety ceiling
+    public static final int MIN_PLAUSIBLE_CENTIVOLTS       = 500;
+    public static final int MAX_PLAUSIBLE_CENTIVOLTS       = 3600;
 
     // Known advertised BLE name prefixes/substrings for LNEX BVM02 family sensors
     private static final String[] KNOWN_NAME_TOKENS = {
@@ -152,14 +158,24 @@ public final class Bvm02Protocol {
         public final boolean endOfHistory;
         public final int nextRecordIndex;
         public final String rawHex;
+        public final long gtmHour;
+        public final long pageStartEpochMs;
 
         public HistoryPage(int protocolVersion, List<HistorySample> samples,
                            boolean endOfHistory, int nextRecordIndex, String rawHex) {
+            this(protocolVersion, samples, endOfHistory, nextRecordIndex, rawHex, -1L, 0L);
+        }
+
+        public HistoryPage(int protocolVersion, List<HistorySample> samples,
+                           boolean endOfHistory, int nextRecordIndex, String rawHex,
+                           long gtmHour, long pageStartEpochMs) {
             this.protocolVersion = protocolVersion;
             this.samples = samples;
             this.endOfHistory = endOfHistory;
             this.nextRecordIndex = nextRecordIndex;
             this.rawHex = rawHex;
+            this.gtmHour = gtmHour;
+            this.pageStartEpochMs = pageStartEpochMs;
         }
     }
 
@@ -568,73 +584,85 @@ public final class Bvm02Protocol {
                 samples.add(new HistorySample(sampleMs, cv, engFlag || cv >= chargeThresholdCv));
             }
         } else if (dataLen >= 30) {
-            // Compact 1-byte per sample fallback (0.1V units, e.g. 126 -> 1260 cV)
+            // Vendor HistoryViewModel.parse(byte): ((b ^ 0x01) & 0xFF) * 9 centivolts
             for (int i = 0; i < 30; i++) {
                 int raw = p[dataOff + i] & 0xFF;
                 if (raw == 0x00 || raw == 0xFF) continue;
-                int cv = raw * 10;
+                int cv = ((raw ^ 0x01) & 0xFF) * 9;
                 if (cv < MIN_PLAUSIBLE_CENTIVOLTS || cv > MAX_PLAUSIBLE_CENTIVOLTS) continue;
-                long sampleMs = hourBaseMs + (i * HISTORY_SAMPLE_INTERVAL_MS);
+                long sampleMs = hourBaseMs + (i * HISTORY_V1_SAMPLE_INTERVAL_MS);
                 if (sampleMs > futureLimitMs) continue;
                 samples.add(new HistorySample(sampleMs, cv, cv >= chargeThresholdCv));
             }
         }
 
-        return new HistoryPage(1, samples, samples.isEmpty(), 0, frame.rawHex);
+        return new HistoryPage(1, samples, samples.isEmpty(), 0, frame.rawHex, -1L, hourBaseMs);
     }
 
     /**
-     * Parses a Command 0x30 (History v2 &amp; Trip Log, FW >= 2.0) response frame.
-     *
-     * <p>RX payload layout: 4-byte big-endian GMT epoch seconds header followed by big-endian
-     * 16-bit voltage samples at 2-minute intervals ({@code 0xFFFF} terminates stored history;
-     * MSB {@code 0x8000} encodes engine-running / driving state).</p>
+     * Parses a Command 0x30 (MTU History v2) response frame without previous-page chaining context.
      */
     public static HistoryPage parseHistoryV2Response(
             DecodedFrame frame,
             int requestedRecordIndex,
             long nowEpochMs,
             boolean is24V) {
+        return parseHistoryV2Response(frame, requestedRecordIndex, nowEpochMs, is24V, -1L, 0L);
+    }
+
+    /**
+     * Parses a Command 0x30 (MTU History v2) response frame.
+     *
+     * <p>Official vendor RX payload layout (124 bytes in MTU &gt; 23 mode):
+     * 4-byte unsigned big-endian {@code gtm} hour counter header followed by 60 big-endian 16-bit
+     * samples at 1-minute intervals ({@code :00}..{@code :59} chronologically within that hour).
+     * Bit 15 ({@code 0x8000}) encodes engine-running / driving state; bits 0..14 encode centivolts
+     * ({@code 0x0000} / {@code 0xFFFF} denote unwritten slots and are skipped without terminating).
+     * End-of-history is signaled strictly by header sentinel {@code gtm == 0xFFFFFFFF} or
+     * {@code payload[0..1] == 0xFFFF}.</p>
+     */
+    public static HistoryPage parseHistoryV2Response(
+            DecodedFrame frame,
+            int requestedRecordIndex,
+            long nowEpochMs,
+            boolean is24V,
+            long prevGtmHour,
+            long prevPageStartMs) {
         if (frame == null || frame.cmd != CMD_GET_HISTORY_V2 || frame.payload == null) {
             return new HistoryPage(2, new ArrayList<HistorySample>(), true, requestedRecordIndex + 1,
-                    frame != null ? frame.rawHex : "");
+                    frame != null ? frame.rawHex : "", -1L, 0L);
         }
         byte[] p = frame.payload;
         List<HistorySample> samples = new ArrayList<HistorySample>();
         if (p.length < 6) {
-            return new HistoryPage(2, samples, true, requestedRecordIndex + 1, frame.rawHex);
-        }
-        int head2 = ((p[0] & 0xFF) << 8) | (p[1] & 0xFF);
-        if (head2 == 0xFFFF) {
-            return new HistoryPage(2, samples, true, requestedRecordIndex + 1, frame.rawHex);
+            return new HistoryPage(2, samples, true, requestedRecordIndex + 1, frame.rawHex, -1L, 0L);
         }
 
-        long baseSec = ((long) (p[0] & 0xFF) << 24)
+        long gtm = ((long) (p[0] & 0xFF) << 24)
                 | ((long) (p[1] & 0xFF) << 16)
                 | ((long) (p[2] & 0xFF) << 8)
                 | ((long) (p[3] & 0xFF));
-        long baseMs = baseSec * 1000L;
-        // Sanity check: must be >= 2020-01-01 and not >1 day in the future
-        if (baseMs < 1_577_836_800_000L || baseMs > nowEpochMs + 86_400_000L) {
-            return new HistoryPage(2, samples, true, requestedRecordIndex + 1, frame.rawHex);
+        int head2 = ((p[0] & 0xFF) << 8) | (p[1] & 0xFF);
+        if (gtm == 0xFFFFFFFFL || head2 == 0xFFFF) {
+            return new HistoryPage(2, samples, true, requestedRecordIndex + 1, frame.rawHex, gtm, 0L);
         }
 
-        boolean sawEndSentinel = false;
+        long baseMs = resolveHistoryV2BaseMs(gtm, requestedRecordIndex, nowEpochMs, prevGtmHour, prevPageStartMs);
+        if (baseMs < 0L) {
+            return new HistoryPage(2, samples, true, requestedRecordIndex + 1, frame.rawHex, gtm, 0L);
+        }
+
         int chargeThresholdCv = is24V ? 2640 : 1320;
         long futureLimitMs = nowEpochMs + 10L * 60L * 1000L;
-        int count = (p.length - 4) / 2;
+        int count = Math.min(60, (p.length - 4) / 2);
         for (int i = 0; i < count; i++) {
             int off = 4 + (i * 2);
             int raw = ((p[off] & 0xFF) << 8) | (p[off + 1] & 0xFF);
-            if (raw == 0xFFFF) {
-                sawEndSentinel = true;
-                break;
-            }
-            if (raw == 0x0000) continue;
+            if (raw == 0x0000 || raw == 0xFFFF) continue;
             boolean engFlag = (raw & 0x8000) != 0;
             int cv = raw & 0x7FFF;
             if (cv < MIN_PLAUSIBLE_CENTIVOLTS || cv > MAX_PLAUSIBLE_CENTIVOLTS) continue;
-            long sampleMs = baseMs + (i * HISTORY_SAMPLE_INTERVAL_MS);
+            long sampleMs = baseMs + (i * HISTORY_V2_SAMPLE_INTERVAL_MS);
             if (sampleMs > futureLimitMs) continue;
             samples.add(new HistorySample(sampleMs, cv, engFlag || cv >= chargeThresholdCv));
         }
@@ -642,9 +670,78 @@ public final class Bvm02Protocol {
         return new HistoryPage(
                 2,
                 samples,
-                sawEndSentinel || samples.isEmpty(),
+                false,
                 requestedRecordIndex + 1,
-                frame.rawHex);
+                frame.rawHex,
+                gtm,
+                baseMs);
+    }
+
+    /**
+     * Resolves the 4-byte unsigned {@code gtm} header of a Cmd 0x30 page into UTC epoch ms across
+     * mutually disjoint timestamp encodings:
+     * <ol>
+     *   <li>Unix epoch seconds ({@code >= 1,577,836,800}, 2020-01-01 .. now+1d)</li>
+     *   <li>Unix epoch hours ({@code 438,288 .. 876,600}, 2020 .. 2070)</li>
+     *   <li>Hours since 2000-01-01T00:00:00Z ({@code 175,320 .. 438,287}, 2020 .. 2049)</li>
+     *   <li>Relative/uninitialized hour counter ({@code < 175,320}): anchored via
+     *       {@code prevGtmHour}/{@code prevPageStartMs} delta or {@code floorHour(now) - idx*1h}</li>
+     * </ol>
+     * Returns {@code -1L} for corrupt/out-of-range headers.
+     */
+    public static long resolveHistoryV2BaseMs(
+            long gtm,
+            int requestedRecordIndex,
+            long nowEpochMs,
+            long prevGtmHour,
+            long prevPageStartMs) {
+        final long epoch2020Ms = 1_577_836_800_000L; // 2020-01-01T00:00:00Z
+        final long epoch2000Ms = 946_684_800_000L;   // 2000-01-01T00:00:00Z
+        final long maxFutureMs = nowEpochMs + 86_400_000L;
+
+        // 1. Unix epoch seconds
+        if (gtm >= 1_577_836_800L && gtm <= (maxFutureMs / 1000L)) {
+            return gtm * 1000L;
+        }
+        // 2. Unix epoch hours (TimeUtil.getCurrentGreenHour)
+        if (gtm >= 438_288L && gtm <= 876_600L) {
+            long cand = gtm * 3_600_000L;
+            if (cand >= epoch2020Ms && cand <= maxFutureMs) {
+                return cand;
+            }
+        }
+        // 3. Hours since 2000-01-01T00:00:00Z (TimeUtil.getZeroTime)
+        if (gtm >= 175_320L && gtm < 438_288L) {
+            long cand = epoch2000Ms + (gtm * 3_600_000L);
+            if (cand >= epoch2020Ms && cand <= maxFutureMs) {
+                return cand;
+            }
+        }
+        // 4. Relative hour counter or uninitialized RTC (< 175,320 hours)
+        if (gtm >= 0L && gtm < 175_320L) {
+            if (prevGtmHour >= 0L && prevPageStartMs >= epoch2020Ms && prevGtmHour > gtm) {
+                long deltaHours = prevGtmHour - gtm;
+                if (deltaHours <= 720L) {
+                    return prevPageStartMs - (deltaHours * 3_600_000L);
+                }
+            }
+            long floorHourMs = (nowEpochMs / 3_600_000L) * 3_600_000L;
+            return floorHourMs - ((long) Math.max(0, requestedRecordIndex) * 3_600_000L);
+        }
+        return -1L;
+    }
+
+    /** Formats a UTC epoch timestamp as {@code yyyy-MM-dd HH:mmZ} for compact diagnostic logs. */
+    public static String formatUtcHour(long epochMs) {
+        if (epochMs <= 0L) return "none";
+        Calendar cal = Calendar.getInstance(TimeZone.getTimeZone("GMT"));
+        cal.setTimeInMillis(epochMs);
+        return String.format(Locale.US, "%04d-%02d-%02d %02d:%02dZ",
+                cal.get(Calendar.YEAR),
+                cal.get(Calendar.MONTH) + 1,
+                cal.get(Calendar.DAY_OF_MONTH),
+                cal.get(Calendar.HOUR_OF_DAY),
+                cal.get(Calendar.MINUTE));
     }
 
     public static boolean isValidPin(String pin) {

@@ -610,8 +610,9 @@ public final class Bvm02SyncService extends Service {
                         boolean caughtUp = prevHistorySyncMs > 0L
                                 && page.pageStartEpochMs > 0L
                                 && (page.pageStartEpochMs + 3_600_000L) < prevHistorySyncMs;
-                        if (page.endOfHistory || caughtUp || emptyRun >= MAX_CONSECUTIVE_EMPTY_V2_PAGES) {
+                        if (page.endOfHistory || caughtUp) {
                             slog.append("HIST_V2 stop idx=").append(idx)
+                                    .append(" gtm=0x").append(String.format(Locale.US, "%08X", page.gtmHour & 0xFFFFFFFFL))
                                     .append(" end=").append(page.endOfHistory)
                                     .append(" caughtUp=").append(caughtUp)
                                     .append(" emptyRun=").append(emptyRun).append('\n');

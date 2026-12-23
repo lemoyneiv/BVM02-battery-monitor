@@ -18,7 +18,7 @@ import java.util.UUID;
  */
 public final class Bvm02Protocol {
 
-    public static final String APP_VERSION = "0.4.2";
+    public static final String APP_VERSION = "0.4.3";
 
     private static final Charset UTF8 = Charset.forName("UTF-8");
 

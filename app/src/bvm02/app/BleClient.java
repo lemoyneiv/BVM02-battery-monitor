@@ -1294,7 +1294,8 @@ public final class BleClient {
         } else if (f.cmd == Bvm02Protocol.CMD_GET_HISTORY_V2 && historyUseV2) {
             Bvm02Protocol.HistoryPage page = Bvm02Protocol.parseHistoryV2Response(
                     f, activeV2Index, historySyncNowMs, is24V, historyPrevGtm, historyPrevPageStartMs);
-            logHistoryPageIfNeeded(f, page, activeV2Index);
+            boolean resumingAfterGap = (historyConsecutiveEmpty > 0 && !page.samples.isEmpty());
+            logHistoryPageIfNeeded(f, page, activeV2Index, resumingAfterGap);
             collectPageSamples(page);
 
             if (page.gtmHour >= 0L && page.pageStartEpochMs > 0L) {
@@ -1319,11 +1320,18 @@ public final class BleClient {
                     && page.pageStartEpochMs > 0L
                     && (page.pageStartEpochMs + 3_600_000L) < historyWatermarkMs;
 
+            // Match official vendor BleDataSourceImpl2: NEVER abort on empty 80 00 gap pages
+            // within the 720-hour (30-day) flash buffer (clock jumps / disconnects create empty hours).
+            // Only apply empty-run cutoff beyond 720h when probing for extra capacity.
+            boolean emptyBeyondVendorWindow = (activeV2Index >= Bvm02Protocol.MAX_HISTORY_HOURS_VENDOR_FULL)
+                    && (historyConsecutiveEmpty >= MAX_CONSECUTIVE_EMPTY_V2_PAGES);
+
             emitActiveHistoryProgress(null);
 
-            if (page.endOfHistory || caughtUpWatermark || historyConsecutiveEmpty >= MAX_CONSECUTIVE_EMPTY_V2_PAGES) {
+            if (page.endOfHistory || caughtUpWatermark || emptyBeyondVendorWindow) {
                 if (uiSyncLog != null) {
                     uiSyncLog.append("STOP_V2 idx=").append(activeV2Index)
+                            .append(" gtm=0x").append(String.format(Locale.US, "%08X", page.gtmHour & 0xFFFFFFFFL))
                             .append(" end=").append(page.endOfHistory)
                             .append(" caughtUp=").append(caughtUpWatermark)
                             .append(" emptyRun=").append(historyConsecutiveEmpty).append('\n');
@@ -1336,7 +1344,12 @@ public final class BleClient {
     }
 
     private void logHistoryPageIfNeeded(Bvm02Protocol.DecodedFrame f, Bvm02Protocol.HistoryPage page, int idx) {
-        if (historyPagesLoggedRaw >= 3) return;
+        logHistoryPageIfNeeded(f, page, idx, false);
+    }
+
+    private void logHistoryPageIfNeeded(Bvm02Protocol.DecodedFrame f, Bvm02Protocol.HistoryPage page,
+                                        int idx, boolean resumingAfterGap) {
+        if (historyPagesLoggedRaw >= 3 && !(resumingAfterGap && historyPagesLoggedRaw < 6)) return;
         historyPagesLoggedRaw++;
         String preview = f.rawHex.length() > 140 ? (f.rawHex.substring(0, 140) + "...") : f.rawHex;
         String line = String.format(Locale.US,
